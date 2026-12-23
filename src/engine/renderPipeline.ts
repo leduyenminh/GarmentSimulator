@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { LightingSettings, ShadingSettings } from '../types/simulator';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { LightingSettings, ShadingSettings, SubjectMode } from '../types/simulator';
 
 const DEG2RAD = Math.PI / 180;
 
@@ -125,6 +126,7 @@ export class StudioRenderPipeline {
   private postScene: THREE.Scene;
   private postCamera: THREE.OrthographicCamera;
   private postMat: THREE.ShaderMaterial;
+  private envRenderTarget: THREE.WebGLRenderTarget;
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({
@@ -137,29 +139,39 @@ export class StudioRenderPipeline {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.toneMappingExposure = 1.04;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#f2f3f5');
 
+    // Soft studio softbox IBL (makes fabric sheen, fold depth & skin tones look photographic!)
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const roomEnv = new RoomEnvironment();
+    this.envRenderTarget = pmrem.fromScene(roomEnv, 0.04);
+    this.scene.environment = this.envRenderTarget.texture;
+    this.scene.environmentIntensity = 0.34;
+    roomEnv.dispose();
+    pmrem.dispose();
+
     // Studio 3-point lighting rig
-    this.ambientLight = new THREE.HemisphereLight('#ffffff', '#d8d4cd', 0.55);
+    this.ambientLight = new THREE.HemisphereLight('#ffffff', '#cfc9bf', 0.42);
     this.scene.add(this.ambientLight);
 
-    this.keyLight = new THREE.DirectionalLight('#fffbf5', 2.5);
+    this.keyLight = new THREE.DirectionalLight('#fffaf2', 2.4);
     this.keyLight.castShadow = true;
     this.keyLight.shadow.mapSize.set(2048, 2048);
-    this.keyLight.shadow.camera.near = 0.5;
-    this.keyLight.shadow.camera.far = 12;
-    this.keyLight.shadow.camera.left = -1.6;
-    this.keyLight.shadow.camera.right = 1.6;
-    this.keyLight.shadow.camera.top = 2.2;
-    this.keyLight.shadow.camera.bottom = -0.4;
-    this.keyLight.shadow.bias = -0.0005;
+    this.keyLight.shadow.camera.near = 0.4;
+    this.keyLight.shadow.camera.far = 11;
+    this.keyLight.shadow.camera.left = -1.45;
+    this.keyLight.shadow.camera.right = 1.45;
+    this.keyLight.shadow.camera.top = 2.05;
+    this.keyLight.shadow.camera.bottom = -0.3;
+    this.keyLight.shadow.bias = -0.00035;
+    this.keyLight.shadow.normalBias = 0.015;
     this.keyLight.target.position.set(0, 0.95, 0);
     this.scene.add(this.keyLight, this.keyLight.target);
 
-    this.rimLight = new THREE.DirectionalLight('#eef4ff', 0.35);
+    this.rimLight = new THREE.DirectionalLight('#eef4ff', 0.42);
     this.rimLight.target.position.set(0, 1.0, 0);
     this.scene.add(this.rimLight, this.rimLight.target);
 
@@ -223,27 +235,48 @@ export class StudioRenderPipeline {
     this.postMat.uniforms.uResolution.value.set(w * dpr, h * dpr);
   }
 
-  public applyLighting(lighting: LightingSettings, backgroundHex: string) {
+  public applyLighting(
+    lighting: LightingSettings,
+    backgroundHex: string,
+    subject: SubjectMode = 'traditional',
+  ) {
     this.scene.background = new THREE.Color(backgroundHex);
     this.postMat.uniforms.uBgColor.value.set(backgroundHex);
 
     const az = lighting.azimuth * DEG2RAD;
     const el = lighting.elevation * DEG2RAD;
-    const radius = 4.2;
+    const isHands = subject === 'hands';
+    const radius = isHands ? 2.4 : 4.2;
+    const targetY = isHands ? 1.14 : 0.95;
+
+    // Dynamically tighten shadow frustum in Hands mode so finger shadows are razor-sharp!
+    const cam = this.keyLight.shadow.camera;
+    const desiredBound = isHands ? 0.72 : 1.45;
+    if (Math.abs(cam.right - desiredBound) > 0.05) {
+      cam.left = -desiredBound;
+      cam.right = desiredBound;
+      cam.top = isHands ? 0.85 : 2.05;
+      cam.bottom = isHands ? -0.65 : -0.3;
+      cam.updateProjectionMatrix();
+    }
+
+    this.keyLight.target.position.set(0, targetY, 0);
+    this.rimLight.target.position.set(0, targetY, 0);
 
     const lx = Math.sin(az) * Math.cos(el);
     const ly = Math.sin(el);
     const lz = Math.cos(az) * Math.cos(el);
 
     this.lightDirWorld.set(lx, ly, lz).normalize();
-    this.keyLight.position.set(lx * radius, 0.95 + ly * radius, lz * radius);
+    this.keyLight.position.set(lx * radius, targetY + ly * radius, lz * radius);
     this.keyLight.intensity = lighting.keyIntensity;
 
     // Rim light positioned roughly opposite key light
-    this.rimLight.position.set(-lx * 3.5, 1.35 + Math.abs(ly) * 1.4, -lz * 3.5);
+    this.rimLight.position.set(-lx * 3.2, targetY + 0.35 + Math.abs(ly) * 1.2, -lz * 3.2);
     this.rimLight.intensity = lighting.rimIntensity;
 
     this.ambientLight.intensity = lighting.ambientIntensity;
+    this.scene.environmentIntensity = THREE.MathUtils.clamp(lighting.ambientIntensity * 0.55, 0.08, 0.75);
     this.notanMat.uniforms.uLightDir.value.copy(this.lightDirWorld);
   }
 
@@ -325,6 +358,7 @@ export class StudioRenderPipeline {
   public dispose() {
     this.colorTarget.dispose();
     this.normalDepthTarget.dispose();
+    this.envRenderTarget.dispose();
     this.notanMat.dispose();
     this.normalDepthMat.dispose();
     this.postMat.dispose();

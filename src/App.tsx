@@ -25,6 +25,7 @@ import { Viewport3D, ViewportHandle } from './components/Viewport3D';
 import { RightSidebar } from './components/RightSidebar';
 import { AboutModal } from './components/AboutModal';
 import { JointGizmoId } from './engine/mannequinRig';
+import { SelectedHandJoint } from './engine/handBuilder';
 
 const BASE_GARMENT_OPTIONS: GarmentOptions = {
   cut: 'womens',
@@ -59,6 +60,11 @@ export function App() {
   const [activePosePreset, setActivePosePreset] = useState<string>('stand');
   const [pose, setPose] = useState<BodyPose>(() => createDefaultPose());
   const [selectedJoint, setSelectedJoint] = useState<JointGizmoId>('leftShoulderPos');
+  const [selectedHandJoint, setSelectedHandJoint] = useState<SelectedHandJoint>({
+    side: 'right',
+    finger: 'index',
+    joint: 'mid',
+  });
 
   const [wind, setWind] = useState<WindSettings>({
     speed: 0,
@@ -106,9 +112,9 @@ export function App() {
     if (next === 'traditional') {
       handleSelectGarment('nhat_binh');
     } else if (next === 'tops') {
-      handleSelectGarment('shirt');
+      handleSelectGarment('nhat_binh_top');
     } else if (next === 'bottoms') {
-      handleSelectGarment('pleated_skirt');
+      handleSelectGarment('hanfu_mamianqun');
     }
   };
 
@@ -190,6 +196,9 @@ export function App() {
           view={view}
           onToggleJoints={() => setView((v) => ({ ...v, showJoints: !v.showJoints }))}
           handState={handState}
+          onChangeHandState={setHandState}
+          selectedHandJoint={selectedHandJoint}
+          onSelectHandJoint={setSelectedHandJoint}
           onLoadSavedPayload={handleLoadSavedPayload}
         />
 
@@ -217,6 +226,8 @@ export function App() {
           view={view}
           onChangeView={(p) => setView((v) => ({ ...v, ...p }))}
           handState={handState}
+          selectedHandJoint={selectedHandJoint}
+          onSelectHandJoint={setSelectedHandJoint}
           onChangeHandState={setHandState}
         />
       </main>

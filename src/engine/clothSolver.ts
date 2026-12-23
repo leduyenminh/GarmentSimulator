@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import { BodyCollider, RigLandmarks } from './mannequinRig';
 import { WindSettings } from '../types/simulator';
+import {
+  FabricWeaveType,
+  getFabricNormalMap,
+  getFabricRoughnessMap,
+  getGarmentPatternTexture,
+  PatternKey,
+} from './fabricMaterials';
 
 export type BoneFrameId =
   | 'torso'
@@ -40,6 +47,10 @@ export interface ClothPanelSpec {
   bendEdges: number[];
   attachments: VertexAttachment[];
   vertexColorSlots?: Array<'primary' | 'secondary' | 'accent' | 'trim'>;
+  /** Woven fabric texture type (silk, cotton, linen, brocade, wool) */
+  weave?: FabricWeaveType;
+  /** Crisp UV-mapped garment pattern texture (replaces blurry vertex colors!) */
+  pattern?: PatternKey;
   stiffnessScale?: number;
   windScale?: number;
   ignoreColliderTags?: string[];
@@ -153,6 +164,7 @@ export class ClothSolver {
     landmarks: RigLandmarks,
     palette: Record<'primary' | 'secondary' | 'accent' | 'trim', string>,
     creases: number,
+    isStudioNeutral = false,
   ) {
     this.dispose();
     this.currentPalette = { ...palette };
@@ -209,16 +221,28 @@ export class ClothSolver {
       // Base vertex RGB + live AO-modulated vertex color buffer (for sculptural fold valley depth!)
       const baseRGB = new Float32Array(vertexCount * 3);
       const colorArr = new Float32Array(vertexCount * 3);
-      const hasPerVertSlot = Boolean(spec.vertexColorSlots && spec.vertexColorSlots.length === vertexCount);
+      const usePatternTex = Boolean(spec.pattern && spec.pattern !== 'plain');
+      const hasPerVertSlot =
+        !usePatternTex && Boolean(spec.vertexColorSlots && spec.vertexColorSlots.length === vertexCount);
       for (let i = 0; i < vertexCount; i++) {
-        const slot = hasPerVertSlot && spec.vertexColorSlots ? spec.vertexColorSlots[i] : spec.colorSlot;
-        tmpCol.set(palette[slot]);
-        baseRGB[i * 3] = tmpCol.r;
-        baseRGB[i * 3 + 1] = tmpCol.g;
-        baseRGB[i * 3 + 2] = tmpCol.b;
-        colorArr[i * 3] = tmpCol.r;
-        colorArr[i * 3 + 1] = tmpCol.g;
-        colorArr[i * 3 + 2] = tmpCol.b;
+        if (usePatternTex) {
+          // Diffuse color comes from crisp UV pattern texture; vertex colors provide pure fold-valley AO!
+          baseRGB[i * 3] = 1;
+          baseRGB[i * 3 + 1] = 1;
+          baseRGB[i * 3 + 2] = 1;
+          colorArr[i * 3] = 1;
+          colorArr[i * 3 + 1] = 1;
+          colorArr[i * 3 + 2] = 1;
+        } else {
+          const slot = hasPerVertSlot && spec.vertexColorSlots ? spec.vertexColorSlots[i] : spec.colorSlot;
+          tmpCol.set(palette[slot]);
+          baseRGB[i * 3] = tmpCol.r;
+          baseRGB[i * 3 + 1] = tmpCol.g;
+          baseRGB[i * 3 + 2] = tmpCol.b;
+          colorArr[i * 3] = tmpCol.r;
+          colorArr[i * 3 + 1] = tmpCol.g;
+          colorArr[i * 3 + 2] = tmpCol.b;
+        }
       }
 
       const geometry = new THREE.BufferGeometry();
@@ -233,16 +257,30 @@ export class ClothSolver {
       geometry.setIndex(spec.indices);
       geometry.computeVertexNormals();
 
-      // Physical woven fabric material with subtle studio sheen!
+      // Physical woven fabric material with micro-weave normal map, roughness map, studio sheen & anti-clip polygonOffset!
+      const weave: FabricWeaveType = spec.weave ?? 'cotton';
+      const normalMap = getFabricNormalMap(weave);
+      const roughnessMap = getFabricRoughnessMap(weave);
+      const patternMap = usePatternTex && spec.pattern
+        ? getGarmentPatternTexture(spec.pattern, palette, isStudioNeutral)
+        : null;
+
       const material = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color('#ffffff'),
+        map: patternMap,
+        normalMap,
+        normalScale: new THREE.Vector2(weave === 'silk' ? 0.24 : 0.42, weave === 'silk' ? 0.24 : 0.42),
+        roughnessMap,
         vertexColors: true,
-        roughness: THREE.MathUtils.lerp(0.88, 0.64, creases),
+        roughness: THREE.MathUtils.lerp(0.92, 0.70, creases),
         metalness: 0.0,
-        sheen: 0.48,
-        sheenRoughness: 0.72,
-        sheenColor: new THREE.Color('#fffdf9'),
+        sheen: weave === 'silk' || weave === 'brocade' ? 0.62 : 0.38,
+        sheenRoughness: weave === 'silk' ? 0.52 : 0.78,
+        sheenColor: new THREE.Color('#fffdf8'),
         side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
       });
 
       const mesh = new THREE.Mesh(geometry, material);
@@ -305,22 +343,34 @@ export class ClothSolver {
   public updatePalette(
     palette: Record<'primary' | 'secondary' | 'accent' | 'trim', string>,
     creases: number,
+    isStudioNeutral = false,
   ) {
     this.currentPalette = { ...palette };
     const tmpCol = new THREE.Color();
     for (const p of this.panels) {
-      const hasPerVertSlot = Boolean(
-        p.spec.vertexColorSlots && p.spec.vertexColorSlots.length === p.vertexCount,
-      );
-      for (let i = 0; i < p.vertexCount; i++) {
-        const slot =
-          hasPerVertSlot && p.spec.vertexColorSlots ? p.spec.vertexColorSlots[i] : p.spec.colorSlot;
-        tmpCol.set(palette[slot]);
-        p.baseRGB[i * 3] = tmpCol.r;
-        p.baseRGB[i * 3 + 1] = tmpCol.g;
-        p.baseRGB[i * 3 + 2] = tmpCol.b;
+      const usePatternTex = Boolean(p.spec.pattern && p.spec.pattern !== 'plain');
+      if (usePatternTex && p.spec.pattern) {
+        p.material.map = getGarmentPatternTexture(p.spec.pattern, palette, isStudioNeutral);
+        p.material.needsUpdate = true;
+        for (let i = 0; i < p.vertexCount; i++) {
+          p.baseRGB[i * 3] = 1;
+          p.baseRGB[i * 3 + 1] = 1;
+          p.baseRGB[i * 3 + 2] = 1;
+        }
+      } else {
+        const hasPerVertSlot = Boolean(
+          p.spec.vertexColorSlots && p.spec.vertexColorSlots.length === p.vertexCount,
+        );
+        for (let i = 0; i < p.vertexCount; i++) {
+          const slot =
+            hasPerVertSlot && p.spec.vertexColorSlots ? p.spec.vertexColorSlots[i] : p.spec.colorSlot;
+          tmpCol.set(palette[slot]);
+          p.baseRGB[i * 3] = tmpCol.r;
+          p.baseRGB[i * 3 + 1] = tmpCol.g;
+          p.baseRGB[i * 3 + 2] = tmpCol.b;
+        }
       }
-      p.material.roughness = THREE.MathUtils.lerp(0.88, 0.62, creases);
+      p.material.roughness = THREE.MathUtils.lerp(0.92, 0.68, creases);
     }
     this.updateFoldCavityShading(creases);
 
@@ -682,11 +732,11 @@ export class ClothSolver {
         }
       }
 
-      // 3. Body Colliders with Natural Fabric Friction + Re-enforce Pins
+      // 3. Enforce pins first, THEN GUARANTEED FINAL COLLISION PROJECTION so body NEVER overlaps cloth!
       for (let pIdx = 0; pIdx < this.panels.length; pIdx++) {
         const p = this.panels[pIdx];
-        this.resolveCollisions(p.pos, p.prevPos, p.invMass, p.vertexCount, allColliders, p.ignoreTags);
         this.applyAttachmentsToArrays(p.attachments, frames, p.pos, p.prevPos, false);
+        this.resolveCollisions(p.pos, p.prevPos, p.invMass, p.vertexCount, allColliders, p.ignoreTags);
       }
     }
 
@@ -711,14 +761,15 @@ export class ClothSolver {
     const friction = 0.28;
 
     for (let i = 0; i < vertexCount; i++) {
-      if (invMass[i] === 0) continue;
+      // Even pinned seam vertices are pushed outside body colliders so shoulders/bust/neck NEVER poke through!
+      const isPinned = invMass[i] === 0;
       const i3 = i * 3;
       let px = pos[i3];
       let py = pos[i3 + 1];
       let pz = pos[i3 + 2];
       let collided = false;
 
-      if (py < floorY) {
+      if (!isPinned && py < floorY) {
         py = floorY;
         collided = true;
       }

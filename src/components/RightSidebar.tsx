@@ -34,6 +34,7 @@ import {
   SKIN_SWATCHES,
 } from '../data/poses';
 import { JointGizmoId } from '../engine/mannequinRig';
+import { SelectedHandJoint } from '../engine/handBuilder';
 import { t } from '../i18n/translations';
 import { LightBoxWidget } from './LightBoxWidget';
 import { ShoulderControlCard, SliderRow } from './ShoulderControlCard';
@@ -63,6 +64,8 @@ interface RightSidebarProps {
   view: ViewSettings;
   onChangeView: (patch: Partial<ViewSettings>) => void;
   handState: HandState;
+  selectedHandJoint: SelectedHandJoint;
+  onSelectHandJoint: (sel: SelectedHandJoint) => void;
   onChangeHandState: (next: HandState) => void;
 }
 
@@ -90,6 +93,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   view,
   onChangeView,
   handState,
+  selectedHandJoint,
+  onSelectHandJoint,
   onChangeHandState,
 }) => {
   const [intensityOpen, setIntensityOpen] = useState(false);
@@ -118,7 +123,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
     <aside className="w-full lg:w-[372px] shrink-0 bg-white border-t lg:border-t-0 lg:border-l border-neutral-200 overflow-y-auto studio-scroll">
       <div className="p-4 space-y-5">
         {subject === 'hands' ? (
-          <HandControls lang={lang} handState={handState} onChange={onChangeHandState} />
+          <HandControls
+            lang={lang}
+            handState={handState}
+            selectedHandJoint={selectedHandJoint}
+            onSelectHandJoint={onSelectHandJoint}
+            showJoints={view.showJoints}
+            onChange={onChangeHandState}
+          />
         ) : (
           <>
             {/* ===================== GARMENT SECTION ===================== */}

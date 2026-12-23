@@ -369,7 +369,108 @@ export const GARMENTS: GarmentMetadata[] = [
     },
   },
 
-  // ===================== MODERN CLOTHING: TOPS =====================
+  // ===================== CLOTHING: TOPS (TRADITIONAL & MODERN) =====================
+  {
+    id: 'nhat_binh_top',
+    category: 'tops',
+    nameEn: 'Nhật Bình Robe',
+    nameVi: 'Áo Nhật Bình',
+    origin: 'Vietnam · Traditional Top',
+    foldNoteEn:
+      'Open-front royal brocade coat with rectangular gold collar and wide banded ngũ sắc sleeves—ideal for studying upper-body tension folds.',
+    foldNoteVi:
+      'Áo choàng cổ vuông Nhật Bình kèm tay rộng viền ngũ sắc giúp nghiên cứu rõ nếp căng phần vai và tay áo.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: {
+      primary: '#b8322a',
+      secondary: '#f2eadc',
+      accent: '#d4a64a',
+      trim: '#245d59',
+    },
+    controls: {
+      sleeveFullness: true,
+      skirtLength: true,
+      accessory: true,
+      accessoryLabelEn: 'Embroidered collar & ngũ sắc cuffs',
+      accessoryLabelVi: 'Viền cổ & dải ngũ sắc',
+    },
+    defaults: { stiffness: 0.35, creases: 0.48, sleeveFullness: 1.1, skirtLength: 64, showAccessory: true },
+  },
+  {
+    id: 'ao_dai_top',
+    category: 'tops',
+    nameEn: 'Áo Dài Tunic',
+    nameVi: 'Áo Dài (Áo)',
+    origin: 'Vietnam · Traditional Top',
+    foldNoteEn:
+      'Fitted raglan silk tunic with Mandarin collar and fluttering split front/back tà panels.',
+    foldNoteVi:
+      'Thân áo dài tay raglan ôm eo kèm cổ cao và hai tà xẻ mềm mại.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#ebe6dc', secondary: '#dcd6ca', accent: '#c2414b', trim: '#d4a574' },
+    controls: { fit: true, collarStyle: true, skirtLength: true, sleeveFullness: true },
+    defaults: { fit: 'regular', collarStyle: 'traditional', stiffness: -0.8, creases: 0.35, sleeveFullness: 0.95, skirtLength: 82 },
+  },
+  {
+    id: 'hanbok_jeogori',
+    category: 'tops',
+    nameEn: 'Hanbok Jeogori',
+    nameVi: 'Áo Jeogori (Hanbok)',
+    origin: 'Korea · Traditional Top',
+    foldNoteEn:
+      'Cropped silk jacket with crisp white dongjeong collar, curved baerae sleeves, and fluttering goreum ties.',
+    foldNoteVi:
+      'Áo ngắn jeogori cổ trắng dongjeong, tay cong baerae và dải dây goreum bay tự do.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#f5efe6', secondary: '#e8c4c0', accent: '#6f9c8d', trim: '#ffffff' },
+    controls: { sleeveFullness: true, accessory: true, accessoryLabelEn: 'Goreum chest ribbons', accessoryLabelVi: 'Dải dây Goreum' },
+    defaults: { stiffness: 0.2, creases: 0.5, sleeveFullness: 1.0, showAccessory: true },
+  },
+  {
+    id: 'hanfu_top',
+    category: 'tops',
+    nameEn: 'Hanfu Shangyi',
+    nameVi: 'Áo Hán phục',
+    origin: 'China · Traditional Top',
+    foldNoteEn:
+      'Cross-collar jiaoling blouse with dramatic hanging guangxiu wide sleeves and optional floating pibo shawl.',
+    foldNoteVi:
+      'Áo giao lĩnh tay quảng tụ rộng rủ sâu kèm dải lụa phi bạch khoác vai.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#f4efe7', secondary: '#7fa19c', accent: '#cf6f68', trim: '#e9d6c5' },
+    controls: { sleeveFullness: true, accessory: true, accessoryLabelEn: 'Pibo silk shawl', accessoryLabelVi: 'Dải lụa Phi Bạch' },
+    defaults: { stiffness: -1.0, creases: 0.35, sleeveFullness: 1.32, showAccessory: true },
+  },
+  {
+    id: 'haori',
+    category: 'tops',
+    nameEn: 'Japanese Haori',
+    nameVi: 'Áo khoác Haori',
+    origin: 'Japan · Traditional Top',
+    foldNoteEn:
+      'Open-front hip-length kimono jacket with clean vertical lapels, hanging tamoto sleeves, and chest haori-himo tie.',
+    foldNoteVi:
+      'Áo khoác Haori mở vạt trước dài ngang hông, tay hộp tamoto và dây cài ngực truyền thống.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#2b3d54', secondary: '#ede8de', accent: '#c84b3e', trim: '#d4a64a' },
+    controls: { cut: true, sleeveFullness: true, skirtLength: true },
+    defaults: { stiffness: 0.35, creases: 0.55, sleeveFullness: 1.0, skirtLength: 52 },
+  },
+  {
+    id: 'victorian_bodice',
+    category: 'tops',
+    nameEn: 'Victorian Bodice',
+    nameVi: 'Áo Corset Victoria',
+    origin: 'Europe · Historical Top',
+    foldNoteEn:
+      'Sculpted corseted satin bodice with dramatic puffed leg-of-mutton sleeves.',
+    foldNoteVi:
+      'Thân áo corset ôm gọn với tay áo phồng cổ điển đặc trưng thế kỷ 19.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#4e1f2d', secondary: '#3f1924', accent: '#d9c6a8', trim: '#8c6943' },
+    controls: { collarStyle: true, sleeveFullness: true },
+    defaults: { collarStyle: 'traditional', stiffness: 0.45, creases: 0.45, sleeveFullness: 1.25 },
+  },
   {
     id: 'shirt',
     category: 'tops',
@@ -471,6 +572,83 @@ export const GARMENTS: GarmentMetadata[] = [
       creases: 0.2,
       sleeveFullness: 1.15,
     },
+  },
+
+  // ===================== CLOTHING: BOTTOMS (TRADITIONAL & MODERN) =====================
+  {
+    id: 'hanfu_mamianqun',
+    category: 'bottoms',
+    nameEn: 'Mamianqun',
+    nameVi: 'Váy Mã Diện Quần',
+    origin: 'China · Ming Horse-Face Skirt',
+    foldNoteEn:
+      'Flat smooth front & back center apron panels flanked by dense accordion side pleats and a gold-woven hem border (zhuanghua).',
+    foldNoteVi:
+      'Mặt trước và sau phẳng rộng (mã diện), hai bên xếp ly nhỏ sắc nét với viền gấm dệt vàng ở chân váy.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#8e2b33', secondary: '#f2eadc', accent: '#d1a44f', trim: '#284a54' },
+    controls: { skirtLength: true, skirtVolume: true },
+    defaults: { stiffness: 0.45, creases: 0.72, skirtLength: 88, skirtVolume: 1.12 },
+  },
+  {
+    id: 'hakama',
+    category: 'bottoms',
+    nameEn: 'Japanese Hakama',
+    nameVi: 'Quần váy Hakama',
+    origin: 'Japan · Traditional Bottoms',
+    foldNoteEn:
+      'Structured wide-leg pleated hakama with 5 crisp front pleats, firm waist koshi-ita sash, and Sendaihira pinstripe weave.',
+    foldNoteVi:
+      'Quần váy Hakama ống siêu rộng với các nếp ly sâu đứng phom và đai lưng thắt gọn.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#28344a', secondary: '#e8e4dc', accent: '#1d2638', trim: '#a69d8e' },
+    controls: { skirtLength: true, skirtVolume: true },
+    defaults: { stiffness: 0.55, creases: 0.7, skirtLength: 88, skirtVolume: 1.15 },
+  },
+  {
+    id: 'hanbok_chima',
+    category: 'bottoms',
+    nameEn: 'Hanbok Chima',
+    nameVi: 'Váy Chima (Hanbok)',
+    origin: 'Korea · Traditional Skirt',
+    foldNoteEn:
+      'High-waisted dome-shaped gathered silk chima skirt supported by an inner sokchima petticoat.',
+    foldNoteVi:
+      'Chân váy chima cạp cao xếp ly dày với phom vòm bồng bềnh đặc trưng.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#e4beb9', secondary: '#f5efe6', accent: '#c99b95', trim: '#ffffff' },
+    controls: { skirtLength: true, skirtVolume: true },
+    defaults: { stiffness: 0.25, creases: 0.55, skirtLength: 90, skirtVolume: 1.2 },
+  },
+  {
+    id: 'ao_dai_trousers',
+    category: 'bottoms',
+    nameEn: 'Áo Dài Trousers',
+    nameVi: 'Quần Lụa Áo Dài',
+    origin: 'Vietnam · Silk Trousers',
+    foldNoteEn:
+      'Ultra-fluid wide-leg silk trousers that ripple effortlessly with leg stride and wind.',
+    foldNoteVi:
+      'Quần lụa ống rộng mềm rủ tạo các ống nếp uyển chuyển theo bước chân và gió.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#ebe7df', secondary: '#ded9cf', accent: '#cfc9be', trim: '#c0b9ac' },
+    controls: { fit: true },
+    defaults: { fit: 'loose', stiffness: -1.0, creases: 0.3 },
+  },
+  {
+    id: 'victorian_skirt',
+    category: 'bottoms',
+    nameEn: 'Victorian Skirt',
+    nameVi: 'Váy Phồng Victoria',
+    origin: 'Europe · Crinoline Gown Skirt',
+    foldNoteEn:
+      'Full 19th-century damask crinoline bell skirt topped with a swagged bustle overskirt.',
+    foldNoteVi:
+      'Chân váy phồng khung crinoline họa tiết gấm damask kèm tầng váy phủ hông.',
+    studioPalette: STUDIO_CREAM,
+    authenticPalette: { primary: '#5a2432', secondary: '#3f1924', accent: '#d9c6a8', trim: '#8c6943' },
+    controls: { skirtLength: true, skirtVolume: true, accessory: true, accessoryLabelEn: 'Tiered bustle overskirt', accessoryLabelVi: 'Tầng váy phủ hông' },
+    defaults: { stiffness: 0.45, creases: 0.5, skirtLength: 92, skirtVolume: 1.3, showAccessory: true },
   },
   {
     id: 'pleated_skirt',

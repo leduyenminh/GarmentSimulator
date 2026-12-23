@@ -14,9 +14,20 @@ export type TraditionalGarmentId =
   | 'cloak';
 
 export type ModernGarmentId =
+  | 'nhat_binh_top'
+  | 'ao_dai_top'
+  | 'hanbok_jeogori'
+  | 'hanfu_top'
+  | 'haori'
+  | 'victorian_bodice'
   | 'shirt'
   | 'coat'
   | 'down_jacket'
+  | 'hanbok_chima'
+  | 'hanfu_mamianqun'
+  | 'hakama'
+  | 'ao_dai_trousers'
+  | 'victorian_skirt'
   | 'pleated_skirt'
   | 'long_skirt'
   | 'trousers';

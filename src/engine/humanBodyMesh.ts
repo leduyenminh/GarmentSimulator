@@ -60,12 +60,76 @@ interface LoftRing {
   weights: Array<[number, number]>;
 }
 
+/** Smoothly upsamples a control ring profile with Catmull-Rom spline interpolation for silky organic human anatomy */
+function upsampleRings(control: LoftRing[], subdivisions = 2): LoftRing[] {
+  if (subdivisions <= 1 || control.length < 3) return control;
+  const out: LoftRing[] = [];
+  const catmull = (p0: number, p1: number, p2: number, p3: number, t: number) => {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    return (
+      0.5 *
+      (2 * p1 +
+        (-p0 + p2) * t +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+    );
+  };
+
+  for (let i = 0; i < control.length - 1; i++) {
+    const r0 = control[Math.max(0, i - 1)];
+    const r1 = control[i];
+    const r2 = control[i + 1];
+    const r3 = control[Math.min(control.length - 1, i + 2)];
+
+    for (let s = 0; s < subdivisions; s++) {
+      const t = s / subdivisions;
+      if (s === 0) {
+        out.push(r1);
+      } else {
+        // Blend bone weights smoothly between r1 and r2
+        const wMap = new Map<number, number>();
+        for (const [b, w] of r1.weights) wMap.set(b, (wMap.get(b) ?? 0) + w * (1 - t));
+        for (const [b, w] of r2.weights) wMap.set(b, (wMap.get(b) ?? 0) + w * t);
+        const weights = Array.from(wMap.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4);
+
+        const shape1 = r1.shape;
+        const shape2 = r2.shape;
+        const blendedShape =
+          shape1 || shape2
+            ? (th: number, rx: number, rz: number): [number, number] => {
+                const p1 = shape1 ? shape1(th, rx, rz) : [Math.sin(th) * rx, Math.cos(th) * rz];
+                const p2 = shape2 ? shape2(th, rx, rz) : [Math.sin(th) * rx, Math.cos(th) * rz];
+                return [p1[0] * (1 - t) + p2[0] * t, p1[1] * (1 - t) + p2[1] * t];
+              }
+            : undefined;
+
+        out.push({
+          y: catmull(r0.y, r1.y, r2.y, r3.y, t),
+          cx: catmull(r0.cx, r1.cx, r2.cx, r3.cx, t),
+          cz: catmull(r0.cz, r1.cz, r2.cz, r3.cz, t),
+          rx: Math.max(0.006, catmull(r0.rx, r1.rx, r2.rx, r3.rx, t)),
+          rz: Math.max(0.006, catmull(r0.rz, r1.rz, r2.rz, r3.rz, t)),
+          shape: blendedShape,
+          weights,
+        });
+      }
+    }
+  }
+  out.push(control[control.length - 1]);
+  return out;
+}
+
 function buildSkinnedLoft(
-  rings: LoftRing[],
+  controlRings: LoftRing[],
   radialSegs: number,
   capBottom: boolean,
   capTop: boolean,
+  smoothSubdivs = 2,
 ): THREE.BufferGeometry {
+  const rings = upsampleRings(controlRings, smoothSubdivs);
   const ringCount = rings.length;
   const positions: number[] = [];
   const uvs: number[] = [];
@@ -234,7 +298,7 @@ function buildTrunkGeometry(cut: 'womens' | 'mens'): THREE.BufferGeometry {
     { y: 1.715, cx: 0, cz: -0.006, rx: 0.018 * s, rz: 0.020 * s, weights: [[4, 1]] },
   ];
 
-  const geo = buildSkinnedLoft(rings, 40, true, true);
+  const geo = buildSkinnedLoft(rings, 48, true, true, 3);
 
   // Enhance upper shoulder / trapezius / collarbone vertices (y = 1.28..1.42) so they smoothly
   // deform with leftClavicle (5) and rightClavicle (8) when the user adjusts Shoulder Position!
@@ -315,7 +379,7 @@ function buildArmGeometry(
     { y: wristY - 0.168, cx: sx - side * 0.009, cz: sz + 0.004, rx: 0.007 * rScale, rz: 0.014 * rScale, weights: [[foreBone, 1]] },
   ];
 
-  return buildSkinnedLoft(rings, 24, true, true);
+  return buildSkinnedLoft(rings, 28, true, true, 2);
 }
 
 /** Build a continuous seamless skinned Leg (Hip -> Thigh -> Knee -> Calf -> Ankle -> Sculpted Foot) */
@@ -357,7 +421,7 @@ function buildLegGeometry(
     { y: 0.008, cx: hipX, cz: 0.046, rx: 0.038 * rScale, rz: 0.094, weights: [[shinBone, 1]] },
   ];
 
-  return buildSkinnedLoft(rings, 24, true, true);
+  return buildSkinnedLoft(rings, 28, true, true, 2);
 }
 
 export function createSculptedHuman(

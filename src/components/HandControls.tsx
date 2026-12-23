@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { FingerName, HandJoints, HandState, HandStyle, Language } from '../types/simulator';
+import { SelectedHandJoint } from '../engine/handBuilder';
 import { HAND_POSE_PRESETS } from '../data/poses';
 import { t } from '../i18n/translations';
 import { SliderRow } from './ShoulderControlCard';
@@ -8,6 +9,9 @@ import { SliderRow } from './ShoulderControlCard';
 interface HandControlsProps {
   lang: Language;
   handState: HandState;
+  selectedHandJoint: SelectedHandJoint;
+  onSelectHandJoint: (sel: SelectedHandJoint) => void;
+  showJoints: boolean;
   onChange: (next: HandState) => void;
 }
 
@@ -19,9 +23,23 @@ const FINGERS: Array<{ id: FingerName; label: string }> = [
   { id: 'pinky', label: 'Pinky' },
 ];
 
-export const HandControls: React.FC<HandControlsProps> = ({ lang, handState, onChange }) => {
+export const HandControls: React.FC<HandControlsProps> = ({
+  lang,
+  handState,
+  selectedHandJoint,
+  onSelectHandJoint,
+  showJoints,
+  onChange,
+}) => {
   const [fineTuneOpen, setFineTuneOpen] = useState(false);
   const [activeFinger, setActiveFinger] = useState<FingerName>('index');
+
+  useEffect(() => {
+    setActiveFinger(selectedHandJoint.finger);
+    if (showJoints) {
+      setFineTuneOpen(true);
+    }
+  }, [selectedHandJoint, showJoints]);
 
   const isEditingLeft = handState.activeSide === 'left';
   const activeJoints: HandJoints = isEditingLeft ? handState.leftJoints : handState.rightJoints;
@@ -160,7 +178,14 @@ export const HandControls: React.FC<HandControlsProps> = ({ lang, handState, onC
                   <button
                     key={f.id}
                     type="button"
-                    onClick={() => setActiveFinger(f.id)}
+                    onClick={() => {
+                      setActiveFinger(f.id);
+                      onSelectHandJoint({
+                        side: handState.activeSide,
+                        finger: f.id,
+                        joint: selectedHandJoint.joint,
+                      });
+                    }}
                     className={`py-1 rounded transition-colors cursor-pointer ${
                       activeFinger === f.id ? 'bg-neutral-950 text-white' : 'text-neutral-600'
                     }`}

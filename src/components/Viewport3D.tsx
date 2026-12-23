@@ -22,7 +22,7 @@ import {
 import { GizmoWidgetType, JointGizmoId, MannequinRig } from '../engine/mannequinRig';
 import { ClothSolver } from '../engine/clothSolver';
 import { buildGarment } from '../engine/garmentBuilders';
-import { HandsSceneRig } from '../engine/handBuilder';
+import { HandJointSlot, HandsSceneRig, SelectedHandJoint } from '../engine/handBuilder';
 import { StudioRenderPipeline } from '../engine/renderPipeline';
 import { getGarmentById } from '../data/garments';
 import { t } from '../i18n/translations';
@@ -49,6 +49,9 @@ interface Viewport3DProps {
   view: ViewSettings;
   onToggleJoints: () => void;
   handState: HandState;
+  onChangeHandState: (next: HandState) => void;
+  selectedHandJoint: SelectedHandJoint;
+  onSelectHandJoint: (sel: SelectedHandJoint) => void;
   onLoadSavedPayload: (payload: SavedFoldsPayload) => void;
 }
 
@@ -130,6 +133,9 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       view,
       onToggleJoints,
       handState,
+      onChangeHandState,
+      selectedHandJoint,
+      onSelectHandJoint,
       onLoadSavedPayload,
     },
     ref,
@@ -179,6 +185,10 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
     poseCallbackRef.current = onChangePose;
     const selectJointRef = useRef(onSelectJoint);
     selectJointRef.current = onSelectJoint;
+    const handCallbackRef = useRef(onChangeHandState);
+    handCallbackRef.current = onChangeHandState;
+    const selectHandJointRef = useRef(onSelectHandJoint);
+    selectHandJointRef.current = onSelectHandJoint;
 
     const engineRef = useRef<{
       pipeline: StudioRenderPipeline;
@@ -202,7 +212,13 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       eng.mannequin.updatePose(animatedPoseRef.current, st.garmentOptions.cut);
       const built = buildGarment(st.garmentId, eng.mannequin.landmarks, st.garmentOptions);
       const palette = resolvePalette(st.garmentId, st.garmentOptions);
-      eng.cloth.loadGarment(built, eng.mannequin.landmarks, palette, st.garmentOptions.creases);
+      eng.cloth.loadGarment(
+        built,
+        eng.mannequin.landmarks,
+        palette,
+        st.garmentOptions.creases,
+        st.garmentOptions.colorMode === 'studio',
+      );
       const calmWind: WindSettings = { ...st.wind, freeze: false, speed: Math.min(st.wind.speed, 0.3) };
       for (let i = 0; i < 18; i++) {
         eng.cloth.step(
@@ -266,7 +282,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       const hands = new HandsSceneRig();
       hands.group.visible = false;
 
-      pipeline.scene.add(mannequin.root, cloth.group, hands.group);
+      pipeline.scene.add(mannequin.root, cloth.group, hands.group, hands.gizmoGroup);
       engineRef.current = { pipeline, camera, controls, mannequin, cloth, hands };
 
       const handleResize = () => {
@@ -287,13 +303,16 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       const dragPlane = new THREE.Plane();
       const intersectPt = new THREE.Vector3();
 
-      let activeMode: 'none' | 'pull' | 'joint' = 'none';
+      let activeMode: 'none' | 'pull' | 'joint' | 'handJoint' = 'none';
       let draggedJointId: JointGizmoId | null = null;
       let draggedWidget: GizmoWidgetType = 'dot';
+      let draggedHandJoint: SelectedHandJoint | null = null;
+      let draggedHandWidget: 'dot' | 'arcFlex' | 'arcSpread' = 'dot';
       let dragStartPos = new THREE.Vector3();
       let dragStartClientX = 0;
       let dragStartClientY = 0;
       let dragStartPose: BodyPose | null = null;
+      let dragStartHandState: HandState | null = null;
 
       const setPointerFromEvent = (e: PointerEvent) => {
         const rect = canvas.getBoundingClientRect();
@@ -323,12 +342,61 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         return out;
       };
 
+      const getActiveHandPickMeshes = (): THREE.Mesh[] => {
+        const out: THREE.Mesh[] = [];
+        for (const p of hands.pickables) {
+          let vis = true;
+          let obj: THREE.Object3D | null = p.hitMesh;
+          while (obj) {
+            if (!obj.visible) {
+              vis = false;
+              break;
+            }
+            obj = obj.parent;
+          }
+          if (vis) out.push(p.hitMesh);
+        }
+        return out;
+      };
+
       const onPointerDown = (e: PointerEvent) => {
         if (e.button !== 0) return;
         const st = stateRef.current;
-        if (st.subject === 'hands') return;
         setPointerFromEvent(e);
         raycaster.setFromCamera(pointerNDC, camera);
+
+        // 0. Interactive 3D Finger Joint Gizmos in Hands Mode!
+        if (st.subject === 'hands') {
+          if (!st.view.showJoints) return;
+          const hits = raycaster.intersectObjects(getActiveHandPickMeshes(), false);
+          if (hits.length > 0) {
+            const hit = hits.find((h) => h.object.userData.widgetType !== 'dot') ?? hits[0];
+            const ud = hit.object.userData as {
+              side: 'left' | 'right';
+              finger: SelectedHandJoint['finger'];
+              joint: HandJointSlot;
+              widgetType: 'dot' | 'arcFlex' | 'arcSpread';
+            };
+            const sel: SelectedHandJoint = { side: ud.side, finger: ud.finger, joint: ud.joint };
+            hands.setSelectedJoint(sel);
+            selectHandJointRef.current(sel);
+            if (st.handState.activeSide !== ud.side) {
+              handCallbackRef.current({ ...st.handState, activeSide: ud.side });
+            }
+
+            draggedHandJoint = sel;
+            draggedHandWidget = ud.widgetType;
+            activeMode = 'handJoint';
+            controls.enabled = false;
+            setCursorStyle('grabbing');
+            dragStartClientX = e.clientX;
+            dragStartClientY = e.clientY;
+            dragStartHandState = JSON.parse(JSON.stringify(st.handState)) as HandState;
+            canvas.setPointerCapture(e.pointerId);
+            setDragHudText(`${ud.side.toUpperCase()} ${ud.finger} (${ud.joint})`);
+          }
+          return;
+        }
 
         // 1. Check 3D Joint Gizmos first when Joints overlay is visible!
         if (st.view.showJoints) {
@@ -386,8 +454,20 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         setPointerFromEvent(e);
         raycaster.setFromCamera(pointerNDC, camera);
 
-        // Hover cursor & joint ring highlight when idle in Joints mode
+        // Hover cursor & joint ring highlight when idle in Joints mode (Body AND Hands!)
         if (activeMode === 'none') {
+          if (st.view.showJoints && st.subject === 'hands') {
+            const hits = raycaster.intersectObjects(getActiveHandPickMeshes(), false);
+            if (hits.length > 0) {
+              const ud = hits[0].object.userData as SelectedHandJoint;
+              hands.setHoveredKey(`${ud.side}:${ud.finger}:${ud.joint}`);
+              setCursorStyle('pointer');
+            } else {
+              hands.setHoveredKey(null);
+              setCursorStyle('grab');
+            }
+            return;
+          }
           if (st.view.showJoints && st.subject !== 'hands') {
             const hits = raycaster.intersectObjects(getActivePickMeshes(), false);
             if (hits.length > 0) {
@@ -400,8 +480,44 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
             }
           } else {
             mannequin.setHoveredJoint(null);
+            hands.setHoveredKey(null);
             setCursorStyle('grab');
           }
+          return;
+        }
+
+        if (activeMode === 'handJoint' && draggedHandJoint && dragStartHandState) {
+          const dxPx = e.clientX - dragStartClientX;
+          const dyPx = -(e.clientY - dragStartClientY);
+          const next = JSON.parse(JSON.stringify(dragStartHandState)) as HandState;
+          const isLeft = draggedHandJoint.side === 'left';
+          const jointsObj = isLeft ? next.leftJoints : next.rightJoints;
+          const fj = jointsObj[draggedHandJoint.finger];
+
+          if (draggedHandWidget === 'arcSpread') {
+            fj.baseSpread = THREE.MathUtils.clamp(Math.round(fj.baseSpread + dxPx * 0.45), -30, 36);
+            setDragHudText(`${isLeft ? 'L' : 'R'} ${draggedHandJoint.finger} Spread: ${fj.baseSpread}°`);
+          } else {
+            const deltaDeg = -dyPx * 0.65; // Drag down/inward curls finger, drag up extends!
+            if (draggedHandJoint.joint === 'base') {
+              fj.baseFlex = THREE.MathUtils.clamp(Math.round(fj.baseFlex + deltaDeg), -25, 100);
+              if (draggedHandWidget === 'dot') {
+                fj.baseSpread = THREE.MathUtils.clamp(Math.round(fj.baseSpread + dxPx * 0.35), -30, 36);
+              }
+              setDragHudText(
+                `${isLeft ? 'L' : 'R'} ${draggedHandJoint.finger} Base: ${fj.baseFlex}° · Spread ${fj.baseSpread}°`,
+              );
+            } else if (draggedHandJoint.joint === 'mid') {
+              fj.midFlex = THREE.MathUtils.clamp(Math.round(fj.midFlex + deltaDeg), -10, 105);
+              setDragHudText(`${isLeft ? 'L' : 'R'} ${draggedHandJoint.finger} Mid Flex: ${fj.midFlex}°`);
+            } else {
+              fj.tipFlex = THREE.MathUtils.clamp(Math.round(fj.tipFlex + deltaDeg), -10, 90);
+              setDragHudText(`${isLeft ? 'L' : 'R'} ${draggedHandJoint.finger} Tip Flex: ${fj.tipFlex}°`);
+            }
+          }
+          if (isLeft) next.leftPreset = '';
+          else next.rightPreset = '';
+          handCallbackRef.current(next);
           return;
         }
 
@@ -580,7 +696,9 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         }
         activeMode = 'none';
         draggedJointId = null;
+        draggedHandJoint = null;
         dragStartPose = null;
+        dragStartHandState = null;
         controls.enabled = true;
         setCursorStyle('grab');
         setDragHudText(null);
@@ -607,17 +725,20 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
           camera.updateProjectionMatrix();
         }
 
-        pipeline.applyLighting(st.lighting, st.view.background);
+        pipeline.applyLighting(st.lighting, st.view.background, st.subject);
 
         if (st.subject === 'hands') {
           mannequin.root.visible = false;
           cloth.group.visible = false;
           hands.group.visible = true;
+          hands.gizmoGroup.visible = st.view.showJoints;
+          hands.orientGizmosToCamera(camera);
           hands.update(st.handState);
         } else {
           mannequin.root.visible = true;
           cloth.group.visible = true;
           hands.group.visible = false;
+          hands.gizmoGroup.visible = false;
           mannequin.gizmoGroup.visible = st.view.showJoints;
           mannequin.orientGizmoRingsToCamera(camera);
 
@@ -641,7 +762,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         pipeline.render(
           camera,
           st.shading,
-          st.subject === 'hands' ? undefined : mannequin.gizmoGroup,
+          st.subject === 'hands' ? hands.gizmoGroup : mannequin.gizmoGroup,
         );
       };
 
@@ -660,10 +781,14 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       };
     }, []);
 
-    // Sync selected joint highlight when changed from sidebar
+    // Sync selected joint highlight when changed from sidebar (Body & Hands!)
     useEffect(() => {
       engineRef.current?.mannequin.setSelectedJoint(selectedJoint);
     }, [selectedJoint]);
+
+    useEffect(() => {
+      engineRef.current?.hands.setSelectedJoint(selectedHandJoint);
+    }, [selectedHandJoint]);
 
     // Rebuild garment mesh when garmentId or structural options change
     useEffect(() => {
@@ -678,7 +803,11 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       const eng = engineRef.current;
       if (!eng) return;
       const palette = resolvePalette(garmentId, garmentOptions);
-      eng.cloth.updatePalette(palette, garmentOptions.creases);
+      eng.cloth.updatePalette(
+        palette,
+        garmentOptions.creases,
+        garmentOptions.colorMode === 'studio',
+      );
     }, [garmentId, garmentOptions.colorMode, garmentOptions.customColor, garmentOptions.creases]);
 
     // Update rigid attachments (obi bow, brooches, belts) when pose shifts
@@ -876,8 +1005,8 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
           </div>
         )}
 
-        {/* Contextual Hint & Selected Joint Badge */}
-        {(clothTool === 'pull' || (view.showJoints && subject !== 'hands')) && (
+        {/* Contextual Hint & Selected Joint Badge (Body AND Hands!) */}
+        {(clothTool === 'pull' || view.showJoints) && (
           <div className="absolute top-3.5 left-3.5 max-w-sm rounded-xl bg-white/92 backdrop-blur-xs border border-neutral-200/90 px-3 py-2 text-[11.5px] leading-snug text-neutral-700 shadow-xs pointer-events-none z-10 space-y-1">
             {view.showJoints && subject !== 'hands' && (
               <div className="font-semibold text-neutral-950 flex items-center gap-1.5">
@@ -885,8 +1014,20 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
                 {JOINT_LABELS[selectedJoint][lang]}
               </div>
             )}
+            {view.showJoints && subject === 'hands' && (
+              <div className="font-semibold text-neutral-950 flex items-center gap-1.5 capitalize">
+                <span className="inline-block w-2 h-2 rounded-full bg-red-500" />
+                {selectedHandJoint.side} {selectedHandJoint.finger} ({selectedHandJoint.joint})
+              </div>
+            )}
             <div>
-              {clothTool === 'pull' ? t(lang, 'pullActiveHint') : t(lang, 'jointsActiveHint')}
+              {clothTool === 'pull'
+                ? t(lang, 'pullActiveHint')
+                : subject === 'hands'
+                  ? lang === 'vi'
+                    ? 'Nhấp chọn khớp ngón tay bất kỳ · Kéo lên/xuống hoặc theo cung đỏ để gập ngón · Kéo vòng xanh để xòe ngón.'
+                    : 'Click any finger knuckle dot to select · Drag up/down or along the red arc to flex · Drag the green ring to spread.'
+                  : t(lang, 'jointsActiveHint')}
             </div>
           </div>
         )}
@@ -944,25 +1085,39 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
                 ))}
               </>
             ) : (
-              (
-                [
-                  ['palm', t(lang, 'palm')],
-                  ['back', t(lang, 'back')],
-                  ['thumb', t(lang, 'thumb')],
-                  ['pinky', t(lang, 'pinky')],
-                  ['top', t(lang, 'top')],
-                  ['bottom', t(lang, 'bottom')],
-                ] as Array<[CameraPreset, string]>
-              ).map(([preset, label]) => (
+              <>
                 <button
-                  key={preset}
                   type="button"
-                  onClick={() => applyCameraPreset(preset)}
-                  className="px-2.5 py-1 rounded-full hover:bg-neutral-100 text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap"
+                  onClick={onToggleJoints}
+                  className={`px-3 py-1 rounded-full transition-colors cursor-pointer ${
+                    view.showJoints
+                      ? 'bg-neutral-950 text-white'
+                      : 'hover:bg-neutral-100 text-neutral-800'
+                  }`}
                 >
-                  {label}
+                  {t(lang, 'joints')}
                 </button>
-              ))
+                <div className="w-px h-4 bg-neutral-200 mx-0.5" />
+                {(
+                  [
+                    ['palm', t(lang, 'palm')],
+                    ['back', t(lang, 'back')],
+                    ['thumb', t(lang, 'thumb')],
+                    ['pinky', t(lang, 'pinky')],
+                    ['top', t(lang, 'top')],
+                    ['bottom', t(lang, 'bottom')],
+                  ] as Array<[CameraPreset, string]>
+                ).map(([preset, label]) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => applyCameraPreset(preset)}
+                    className="px-2.5 py-1 rounded-full hover:bg-neutral-100 text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </>
             )}
 
             <div className="w-px h-4 bg-neutral-200 mx-0.5" />

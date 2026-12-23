@@ -4,6 +4,25 @@ import { FingerName, HandJoints, HandState, HandStyle } from '../types/simulator
 
 const DEG2RAD = Math.PI / 180;
 
+export type HandJointSlot = 'base' | 'mid' | 'tip';
+
+export interface SelectedHandJoint {
+  side: 'left' | 'right';
+  finger: FingerName;
+  joint: HandJointSlot;
+}
+
+export interface HandGizmoPickable {
+  side: 'left' | 'right';
+  finger: FingerName;
+  joint: HandJointSlot;
+  widgetType: 'dot' | 'arcFlex' | 'arcSpread';
+  hitMesh: THREE.Mesh;
+}
+
+const ALL_FINGERS: FingerName[] = ['thumb', 'index', 'middle', 'ring', 'pinky'];
+const ALL_JOINT_SLOTS: HandJointSlot[] = ['base', 'mid', 'tip'];
+
 // WebXR generic-hand bone chain definitions
 const FINGER_BONE_CHAINS: Record<FingerName, string[]> = {
   thumb: ['thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip'],
@@ -111,6 +130,44 @@ class RealisticGLBHand {
         console.warn(`Could not load ${url}:`, err);
       },
     );
+  }
+
+  public getJointWorldPos(finger: FingerName, joint: HandJointSlot, out: THREE.Vector3): boolean {
+    if (!this.ready) return false;
+    const chain = FINGER_BONE_CHAINS[finger];
+    const isThumb = finger === 'thumb';
+    const boneName = isThumb
+      ? joint === 'base'
+        ? chain[0]
+        : joint === 'mid'
+          ? chain[1]
+          : chain[2]
+      : joint === 'base'
+        ? chain[1]
+        : joint === 'mid'
+          ? chain[2]
+          : chain[3];
+    const rec = this.bindMap.get(boneName);
+    if (!rec) return false;
+    rec.node.getWorldPosition(out);
+    return true;
+  }
+
+  public getTipWorldPos(finger: FingerName, out: THREE.Vector3): boolean {
+    if (!this.ready) return false;
+    const chain = FINGER_BONE_CHAINS[finger];
+    const rec = this.bindMap.get(chain[chain.length - 1]);
+    if (!rec) return false;
+    rec.node.getWorldPosition(out);
+    return true;
+  }
+
+  public getWristWorldPos(out: THREE.Vector3): boolean {
+    if (!this.ready) return false;
+    const rec = this.bindMap.get('wrist');
+    if (!rec) return false;
+    rec.node.getWorldPosition(out);
+    return true;
   }
 
   public applyJoints(joints: HandJoints, boniness: number) {
@@ -334,6 +391,28 @@ class StylizedHandRig {
     this.chains.thumb = { basePivot: thumbBase, midPivot: thumbMid, tipPivot: thumbTip };
   }
 
+  public getJointWorldPos(finger: FingerName, joint: HandJointSlot, out: THREE.Vector3): boolean {
+    const c = this.chains[finger];
+    if (!c) return false;
+    const obj = joint === 'base' ? c.basePivot : joint === 'mid' ? c.midPivot : c.tipPivot;
+    obj.getWorldPosition(out);
+    return true;
+  }
+
+  public getTipWorldPos(finger: FingerName, out: THREE.Vector3): boolean {
+    const c = this.chains[finger];
+    if (!c) return false;
+    out.set(0, 0.036, 0);
+    c.tipPivot.localToWorld(out);
+    return true;
+  }
+
+  public getWristWorldPos(out: THREE.Vector3): boolean {
+    out.set(0, -0.02, 0);
+    this.root.localToWorld(out);
+    return true;
+  }
+
   public applyJoints(joints: HandJoints) {
     const s = this.sideSign;
     (['index', 'middle', 'ring', 'pinky'] as FingerName[]).forEach((name) => {
@@ -356,6 +435,8 @@ class StylizedHandRig {
 
 export class HandsSceneRig {
   public readonly group = new THREE.Group();
+  public readonly gizmoGroup = new THREE.Group();
+  public readonly pickables: HandGizmoPickable[] = [];
   public readonly realisticMat: THREE.MeshStandardMaterial;
   public readonly stylizedMat: THREE.MeshStandardMaterial;
 
@@ -365,10 +446,22 @@ export class HandsSceneRig {
   private stylizedRight: StylizedHandRig;
   private lastStylizedMode: 'bjd' | 'planar' = 'bjd';
 
+  // Interactive 3D Finger Joint Gizmos (same UX as Body Joints!)
+  private boneLines!: THREE.LineSegments;
+  private dotMap = new Map<string, { grp: THREE.Group; core: THREE.Mesh; ring: THREE.Mesh; hit: THREE.Mesh }>();
+  private activeArcGroup = new THREE.Group();
+  private flexArcMesh!: THREE.Mesh;
+  private flexArcHit!: THREE.Mesh;
+  private spreadRingGroup = new THREE.Group();
+  private spreadRingHit!: THREE.Mesh;
+
+  public selectedJoint: SelectedHandJoint = { side: 'right', finger: 'index', joint: 'mid' };
+  public hoveredKey: string | null = null;
+
   constructor() {
     this.realisticMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color('#f1c7a8'),
-      roughness: 0.56,
+      roughness: 0.54,
       metalness: 0.01,
     });
     this.stylizedMat = new THREE.MeshStandardMaterial({
@@ -390,6 +483,124 @@ export class HandsSceneRig {
     );
     this.group.position.set(0, 0.94, 0);
     this.group.scale.setScalar(1.9);
+
+    this.gizmoGroup.visible = false;
+    this.buildFingerGizmos();
+  }
+
+  private buildFingerGizmos() {
+    // 2 hands * 5 fingers * 4 segments = 40 line segments = 80 vertices
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(80 * 3), 3));
+    const lineMat = new THREE.LineBasicMaterial({
+      color: 0x2563eb,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.82,
+    });
+    this.boneLines = new THREE.LineSegments(lineGeo, lineMat);
+    this.boneLines.renderOrder = 995;
+    this.gizmoGroup.add(this.boneLines);
+
+    const hitMat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      depthTest: false,
+    });
+
+    for (const side of ['left', 'right'] as const) {
+      for (const finger of ALL_FINGERS) {
+        for (const joint of ALL_JOINT_SLOTS) {
+          const key = `${side}:${finger}:${joint}`;
+          const grp = new THREE.Group();
+          const color = joint === 'base' ? 0xf59e0b : joint === 'mid' ? 0x0284c7 : 0xef4444;
+          const core = new THREE.Mesh(
+            new THREE.SphereGeometry(joint === 'base' ? 0.014 : 0.011, 14, 10),
+            new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.96 }),
+          );
+          core.renderOrder = 1002;
+          grp.add(core);
+
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.017, 0.023, 24),
+            new THREE.MeshBasicMaterial({
+              color: 0x111827,
+              side: THREE.DoubleSide,
+              depthTest: false,
+              transparent: true,
+              opacity: 0.92,
+            }),
+          );
+          ring.renderOrder = 1001;
+          ring.visible = false;
+          grp.add(ring);
+
+          const hit = new THREE.Mesh(new THREE.SphereGeometry(0.044, 10, 8), hitMat);
+          hit.renderOrder = 1003;
+          hit.userData = { side, finger, joint, widgetType: 'dot' };
+          grp.add(hit);
+
+          this.gizmoGroup.add(grp);
+          this.dotMap.set(key, { grp, core, ring, hit });
+          this.pickables.push({ side, finger, joint, widgetType: 'dot', hitMesh: hit });
+        }
+      }
+    }
+
+    // Active Finger Joint Arc Manipulators (Red Flexion Arc + Green Spread Ring)
+    const arcR = 0.068;
+    this.flexArcMesh = new THREE.Mesh(
+      new THREE.TorusGeometry(arcR, 0.0032, 8, 32, Math.PI * 1.15),
+      new THREE.MeshBasicMaterial({ color: 0xef4444, depthTest: false, transparent: true, opacity: 0.94 }),
+    );
+    this.flexArcMesh.rotation.y = Math.PI / 2;
+    this.flexArcMesh.rotation.x = -Math.PI * 0.55;
+    this.flexArcMesh.renderOrder = 1000;
+    this.activeArcGroup.add(this.flexArcMesh);
+
+    this.flexArcHit = new THREE.Mesh(
+      new THREE.TorusGeometry(arcR, 0.016, 8, 24, Math.PI * 1.15),
+      hitMat,
+    );
+    this.flexArcHit.rotation.copy(this.flexArcMesh.rotation);
+    this.flexArcHit.userData = { ...this.selectedJoint, widgetType: 'arcFlex' };
+    this.activeArcGroup.add(this.flexArcHit);
+
+    const greenRing = new THREE.Mesh(
+      new THREE.TorusGeometry(arcR * 0.85, 0.003, 8, 32),
+      new THREE.MeshBasicMaterial({ color: 0x10b981, depthTest: false, transparent: true, opacity: 0.9 }),
+    );
+    greenRing.renderOrder = 1000;
+    this.spreadRingGroup.add(greenRing);
+
+    this.spreadRingHit = new THREE.Mesh(new THREE.TorusGeometry(arcR * 0.85, 0.015, 8, 24), hitMat);
+    this.spreadRingHit.userData = { ...this.selectedJoint, widgetType: 'arcSpread' };
+    this.spreadRingGroup.add(this.spreadRingHit);
+
+    this.activeArcGroup.add(this.spreadRingGroup);
+    this.gizmoGroup.add(this.activeArcGroup);
+
+    this.pickables.push(
+      { ...this.selectedJoint, widgetType: 'arcFlex', hitMesh: this.flexArcHit },
+      { ...this.selectedJoint, widgetType: 'arcSpread', hitMesh: this.spreadRingHit },
+    );
+  }
+
+  public setSelectedJoint(sel: SelectedHandJoint) {
+    this.selectedJoint = sel;
+    this.flexArcHit.userData = { ...sel, widgetType: 'arcFlex' };
+    this.spreadRingHit.userData = { ...sel, widgetType: 'arcSpread' };
+  }
+
+  public setHoveredKey(key: string | null) {
+    this.hoveredKey = key;
+  }
+
+  public orientGizmosToCamera(camera: THREE.Camera) {
+    for (const item of this.dotMap.values()) {
+      item.ring.quaternion.copy(camera.quaternion);
+    }
   }
 
   public update(state: HandState) {
@@ -425,5 +636,94 @@ export class HandsSceneRig {
       this.stylizedLeft.applyJoints(state.leftJoints);
       this.stylizedRight.applyJoints(state.rightJoints);
     }
+
+    // Update 3D Finger Joint Gizmos whenever visible
+    if (this.gizmoGroup.visible) {
+      this.group.updateMatrixWorld(true);
+      this.updateFingerGizmos(isRealistic, showLeft, showRight);
+    }
+  }
+
+  private updateFingerGizmos(isRealistic: boolean, showLeft: boolean, showRight: boolean) {
+    const posAttr = this.boneLines.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const arr = posAttr.array as Float32Array;
+    arr.fill(0);
+    let cursor = 0;
+
+    const pWrist = new THREE.Vector3();
+    const pBase = new THREE.Vector3();
+    const pMid = new THREE.Vector3();
+    const pTip = new THREE.Vector3();
+    const pEnd = new THREE.Vector3();
+
+    const pushSeg = (a: THREE.Vector3, b: THREE.Vector3) => {
+      arr[cursor++] = a.x; arr[cursor++] = a.y; arr[cursor++] = a.z;
+      arr[cursor++] = b.x; arr[cursor++] = b.y; arr[cursor++] = b.z;
+    };
+
+    let activeArcSet = false;
+    const selKey = `${this.selectedJoint.side}:${this.selectedJoint.finger}:${this.selectedJoint.joint}`;
+
+    for (const side of ['left', 'right'] as const) {
+      const visible = side === 'left' ? showLeft : showRight;
+      const rig =
+        side === 'left'
+          ? isRealistic
+            ? this.realisticLeft
+            : this.stylizedLeft
+          : isRealistic
+            ? this.realisticRight
+            : this.stylizedRight;
+
+      const hasWrist = visible && rig.getWristWorldPos(pWrist);
+
+      for (const finger of ALL_FINGERS) {
+        const okBase = visible && rig.getJointWorldPos(finger, 'base', pBase);
+        const okMid = visible && rig.getJointWorldPos(finger, 'mid', pMid);
+        const okTip = visible && rig.getJointWorldPos(finger, 'tip', pTip);
+        const okEnd = visible && rig.getTipWorldPos(finger, pEnd);
+
+        if (okBase && okMid && okTip && okEnd) {
+          if (hasWrist) pushSeg(pWrist, pBase);
+          pushSeg(pBase, pMid);
+          pushSeg(pMid, pTip);
+          pushSeg(pTip, pEnd);
+        }
+
+        const slotPositions: Record<HandJointSlot, [boolean, THREE.Vector3]> = {
+          base: [okBase, pBase],
+          mid: [okMid, pMid],
+          tip: [okTip, pTip],
+        };
+
+        for (const joint of ALL_JOINT_SLOTS) {
+          const key = `${side}:${finger}:${joint}`;
+          const dot = this.dotMap.get(key)!;
+          const [ok, pt] = slotPositions[joint];
+          dot.grp.visible = ok;
+          if (ok) {
+            dot.grp.position.copy(pt);
+            const isSel = key === selKey;
+            const isHov = key === this.hoveredKey;
+            dot.ring.visible = isSel || isHov;
+            (dot.ring.material as THREE.MeshBasicMaterial).color.setHex(
+              isSel ? 0x111827 : 0x38bdf8,
+            );
+            dot.core.scale.setScalar(isSel ? 1.3 : isHov ? 1.18 : 1.0);
+            if (isSel) {
+              this.activeArcGroup.visible = true;
+              this.activeArcGroup.position.copy(pt);
+              this.spreadRingGroup.visible = joint === 'base';
+              activeArcSet = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (!activeArcSet) {
+      this.activeArcGroup.visible = false;
+    }
+    posAttr.needsUpdate = true;
   }
 }

@@ -627,30 +627,42 @@ export class MannequinRig {
       list.push({ type: 'sphere', a: a.clone(), r, tag });
     };
 
-    // Sculpted human body colliders with safe cloth offset margin (covers bust & clavicles cleanly!)
-    addEllipsoid(L.chest, L.chestRadiusX + 0.018, 0.168, L.chestRadiusZ + 0.034, L.torsoQuat, 'torso');
-    addEllipsoid(L.waist, L.waistRadiusX + 0.016, 0.118, L.waistRadiusZ + 0.018, L.torsoQuat, 'waist');
-    addEllipsoid(L.pelvis, L.hipRadiusX + 0.015, 0.128, L.hipRadiusZ + 0.018, L.pelvisQuat, 'pelvis');
-    addCapsule(L.neckBase, L.neckTop, 0.052, 'neck');
-    addSphere(L.head, 0.095, 'head');
+    // Dense, guaranteed-enclosing human body colliders (+22mm shell outside every rendered SkinnedMesh part!)
+    const isMens = this.currentCut === 'mens';
+    addEllipsoid(L.chest, L.chestRadiusX + 0.024, 0.172, L.chestRadiusZ + 0.036, L.torsoQuat, 'torso');
+    // Subtle smooth bust/pectoral front support (blends gently inside torso ellipsoid without bulging!)
+    const bustZ = L.chestRadiusZ + (isMens ? 0.004 : 0.010);
+    const bustOffsetL = new THREE.Vector3(0.058, -0.015, bustZ).applyQuaternion(L.torsoQuat).add(L.chest);
+    const bustOffsetR = new THREE.Vector3(-0.058, -0.015, bustZ).applyQuaternion(L.torsoQuat).add(L.chest);
+    addSphere(bustOffsetL, isMens ? 0.052 : 0.056, 'bustL');
+    addSphere(bustOffsetR, isMens ? 0.052 : 0.056, 'bustR');
 
-    // Movable Shoulders & Clavicles
-    addSphere(L.leftShoulder, 0.055, 'leftShoulder');
-    addSphere(L.rightShoulder, 0.055, 'rightShoulder');
-    addCapsule(L.neckBase, L.leftShoulder, 0.036, 'leftClavicle');
-    addCapsule(L.neckBase, L.rightShoulder, 0.036, 'rightClavicle');
+    addEllipsoid(L.waist, L.waistRadiusX + 0.022, 0.125, L.waistRadiusZ + 0.026, L.torsoQuat, 'waist');
+    addEllipsoid(L.pelvis, L.hipRadiusX + 0.024, 0.138, L.hipRadiusZ + 0.032, L.pelvisQuat, 'pelvis');
+    addCapsule(L.neckBase, L.neckTop, 0.056, 'neck');
+    addSphere(L.head, 0.098, 'head');
 
-    // Arms
-    addCapsule(L.leftShoulder, L.leftElbow, 0.048, 'leftUpperArm');
-    addCapsule(L.rightShoulder, L.rightElbow, 0.048, 'rightUpperArm');
-    addCapsule(L.leftElbow, L.leftWrist, 0.037, 'leftForearm');
-    addCapsule(L.rightElbow, L.rightWrist, 0.037, 'rightForearm');
+    // Movable Shoulders & Clavicles (generous caps eliminate shoulder-cap poke-through completely!)
+    addSphere(L.leftShoulder, 0.066, 'leftShoulder');
+    addSphere(L.rightShoulder, 0.066, 'rightShoulder');
+    addCapsule(L.neckBase, L.leftShoulder, 0.048, 'leftClavicle');
+    addCapsule(L.neckBase, L.rightShoulder, 0.048, 'rightClavicle');
 
-    // Legs
-    addCapsule(L.leftHip, L.leftKnee, 0.072, 'leftThigh');
-    addCapsule(L.rightHip, L.rightKnee, 0.072, 'rightThigh');
-    addCapsule(L.leftKnee, L.leftAnkle, 0.050, 'leftShin');
-    addCapsule(L.rightKnee, L.rightAnkle, 0.050, 'rightShin');
+    // Arms & Elbows (generous radius prevents forearm/elbow poke-through in bent poses!)
+    addCapsule(L.leftShoulder, L.leftElbow, 0.058, 'leftUpperArm');
+    addCapsule(L.rightShoulder, L.rightElbow, 0.058, 'rightUpperArm');
+    addSphere(L.leftElbow, 0.050, 'leftElbow');
+    addSphere(L.rightElbow, 0.050, 'rightElbow');
+    addCapsule(L.leftElbow, L.leftWrist, 0.046, 'leftForearm');
+    addCapsule(L.rightElbow, L.rightWrist, 0.046, 'rightForearm');
+
+    // Legs & Knees (generous radius prevents thigh/knee poke-through in Contrapposto & seated poses!)
+    addCapsule(L.leftHip, L.leftKnee, 0.086, 'leftThigh');
+    addCapsule(L.rightHip, L.rightKnee, 0.086, 'rightThigh');
+    addSphere(L.leftKnee, 0.062, 'leftKnee');
+    addSphere(L.rightKnee, 0.062, 'rightKnee');
+    addCapsule(L.leftKnee, L.leftAnkle, 0.060, 'leftShin');
+    addCapsule(L.rightKnee, L.rightAnkle, 0.060, 'rightShin');
 
     this.colliders = list;
   }
