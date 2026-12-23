@@ -1,6 +1,6 @@
 export type Language = 'en' | 'vi';
 
-export type SubjectMode = 'traditional' | 'modern' | 'hands';
+export type SubjectMode = 'traditional' | 'tops' | 'bottoms' | 'hands';
 
 export type TraditionalGarmentId =
   | 'nhat_binh'
@@ -115,7 +115,17 @@ export interface ViewSettings {
   showJoints: boolean;
 }
 
-export type CameraPreset = 'front' | 'back' | 'left' | 'right' | 'threeQuarter' | 'palm' | 'thumb' | 'pinky';
+export type CameraPreset =
+  | 'front'
+  | 'back'
+  | 'left'
+  | 'right'
+  | 'top'
+  | 'bottom'
+  | 'threeQuarter'
+  | 'palm'
+  | 'thumb'
+  | 'pinky';
 
 export type ClothToolMode = 'orbit' | 'pull';
 

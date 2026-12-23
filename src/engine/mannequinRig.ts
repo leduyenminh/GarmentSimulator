@@ -1,21 +1,17 @@
 import * as THREE from 'three';
 import { ArmPose, BodyPose, LegPose } from '../types/simulator';
+import { createSculptedHuman, SculptedHumanParts } from './humanBodyMesh';
 
 export type ColliderType = 'sphere' | 'capsule' | 'ellipsoid';
 
 export interface BodyCollider {
   type: ColliderType;
-  /** Center (sphere/ellipsoid) or point A (capsule) in world space */
   a: THREE.Vector3;
-  /** Point B (capsule) in world space */
   b?: THREE.Vector3;
-  /** Radius (sphere/capsule) or radii (ellipsoid) */
   r: number;
   radii?: THREE.Vector3;
-  /** Orientation quaternion for ellipsoid */
   quat?: THREE.Quaternion;
   invQuat?: THREE.Quaternion;
-  /** Optional tag for garment-specific collider filtering */
   tag: string;
 }
 
@@ -57,25 +53,32 @@ export interface RigLandmarks {
   hipRadiusZ: number;
 }
 
-export interface JointHandleInfo {
-  id:
-    | 'leftShoulderPos'
-    | 'rightShoulderPos'
-    | 'leftElbow'
-    | 'rightElbow'
-    | 'leftWrist'
-    | 'rightWrist'
-    | 'chest';
-  mesh: THREE.Mesh;
+export type JointGizmoId =
+  | 'leftShoulderPos'
+  | 'rightShoulderPos'
+  | 'chest'
+  | 'leftElbow'
+  | 'rightElbow'
+  | 'leftWrist'
+  | 'rightWrist'
+  | 'leftKnee'
+  | 'rightKnee';
+
+export type GizmoWidgetType =
+  | 'dot'
+  | 'arcBend'
+  | 'arcTwist'
+  | 'axisY'
+  | 'axisX'
+  | 'axisZ';
+
+export interface GizmoPickable {
+  jointId: JointGizmoId;
+  widgetType: GizmoWidgetType;
+  hitMesh: THREE.Mesh;
 }
 
 const DEG2RAD = Math.PI / 180;
-
-function createLimbGeometry(rTop: number, rBot: number, length: number, radialSegs = 20): THREE.BufferGeometry {
-  const geo = new THREE.CylinderGeometry(rTop, rBot, length, radialSegs, 6);
-  geo.translate(0, -length / 2, 0);
-  return geo;
-}
 
 export class MannequinRig {
   public readonly root = new THREE.Group();
@@ -83,63 +86,52 @@ export class MannequinRig {
   public readonly gizmoGroup = new THREE.Group();
   public readonly plinthGroup = new THREE.Group();
   public readonly material: THREE.MeshStandardMaterial;
-  public readonly jointHandles: JointHandleInfo[] = [];
 
-  // Hierarchy pivots
-  private pelvisPivot = new THREE.Group();
-  private torsoPivot = new THREE.Group();
-  private neckPivot = new THREE.Group();
+  // Pickable gizmo hit meshes (dots + active arcs/axes)
+  public readonly pickables: GizmoPickable[] = [];
 
-  private leftShoulderPivot = new THREE.Group();
-  private leftUpperArmPivot = new THREE.Group();
-  private leftElbowPivot = new THREE.Group();
+  private humanParts!: SculptedHumanParts;
+  private currentCut: 'womens' | 'mens' = 'womens';
   private leftWristMarker = new THREE.Object3D();
-
-  private rightShoulderPivot = new THREE.Group();
-  private rightUpperArmPivot = new THREE.Group();
-  private rightElbowPivot = new THREE.Group();
   private rightWristMarker = new THREE.Object3D();
+  private leftAnkleMarker = new THREE.Object3D();
+  private rightAnkleMarker = new THREE.Object3D();
 
-  private leftHipPivot = new THREE.Group();
-  private leftKneePivot = new THREE.Group();
-  private leftAnklePivot = new THREE.Group();
+  // Gizmo visuals
+  private boneLinesFront!: THREE.LineSegments;
+  private boneLinesBack!: THREE.LineSegments;
+  private dotVisuals: Record<JointGizmoId, { group: THREE.Group; core: THREE.Mesh; ring: THREE.Mesh; hit: THREE.Mesh }> =
+    {} as Record<JointGizmoId, { group: THREE.Group; core: THREE.Mesh; ring: THREE.Mesh; hit: THREE.Mesh }>;
 
-  private rightHipPivot = new THREE.Group();
-  private rightKneePivot = new THREE.Group();
-  private rightAnklePivot = new THREE.Group();
+  // Selected joint interactive arc / axis manipulator group
+  private activeManipulatorGroup = new THREE.Group();
+  private bendArcGroup = new THREE.Group();
+  private twistRingGroup = new THREE.Group();
+  private shoulderAxisGroup = new THREE.Group();
+  private bendArcHit!: THREE.Mesh;
+  private twistRingHit!: THREE.Mesh;
+  private axisYHit!: THREE.Mesh;
+  private axisXHit!: THREE.Mesh;
+  private axisZHit!: THREE.Mesh;
 
-  // Dynamic meshes that stretch/reorient with clavicle position
-  private leftClavicleMesh!: THREE.Mesh;
-  private rightClavicleMesh!: THREE.Mesh;
-  private leftTrapMesh!: THREE.Mesh;
-  private rightTrapMesh!: THREE.Mesh;
-  private chestMesh!: THREE.Mesh;
-  private waistMesh!: THREE.Mesh;
-  private pelvisMesh!: THREE.Mesh;
-  private bustLeft!: THREE.Mesh;
-  private bustRight!: THREE.Mesh;
-
-  // Gizmo lines and handles
-  private boneLines!: THREE.LineSegments;
-  private handleMeshes: Record<string, THREE.Mesh> = {};
-  private ringMeshes: THREE.Line[] = [];
+  public selectedJoint: JointGizmoId = 'leftShoulderPos';
+  public hoveredJoint: JointGizmoId | null = null;
 
   public landmarks!: RigLandmarks;
   private colliders: BodyCollider[] = [];
 
   // Dimensions (meters)
-  private readonly upperArmLen = 0.285;
-  private readonly forearmLen = 0.255;
-  private readonly thighLen = 0.40;
-  private readonly shinLen = 0.39;
-
-  private currentCut: 'womens' | 'mens' = 'womens';
+  public readonly upperArmLen = 0.285;
+  public readonly forearmLen = 0.255;
+  public readonly thighLen = 0.40;
+  public readonly shinLen = 0.39;
 
   constructor() {
+    // Realistic warm artist studio clay/human tone (smooth matte organic shading)
     this.material = new THREE.MeshStandardMaterial({
-      color: new THREE.Color('#c8c5bf'),
-      roughness: 0.78,
-      metalness: 0.02,
+      color: new THREE.Color('#d8cfc6'),
+      roughness: 0.68,
+      metalness: 0.01,
     });
 
     this.root.add(this.mannequinGroup);
@@ -148,353 +140,340 @@ export class MannequinRig {
     this.gizmoGroup.visible = false;
 
     this.buildPlinth();
-    this.buildBodyHierarchy();
+    this.buildHumanMesh('womens');
     this.buildGizmos();
   }
 
   private buildPlinth() {
     const plinthMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color('#dfddd8'),
-      roughness: 0.88,
+      color: new THREE.Color('#e3e0da'),
+      roughness: 0.9,
       metalness: 0.0,
     });
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.49, 0.036, 48), plinthMat);
-    base.position.y = -0.018;
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.49, 0.032, 56), plinthMat);
+    base.position.y = -0.016;
     base.receiveShadow = true;
     this.plinthGroup.add(base);
   }
 
-  private buildBodyHierarchy() {
-    const mat = this.material;
+  private buildHumanMesh(cut: 'womens' | 'mens') {
+    // Dispose old meshes if switching cut
+    while (this.mannequinGroup.children.length > 0) {
+      const child = this.mannequinGroup.children[0];
+      this.mannequinGroup.remove(child);
+      child.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          (obj as THREE.Mesh).geometry.dispose();
+        }
+      });
+    }
 
-    // Pelvis at y = 0.89
-    this.pelvisPivot.position.set(0, 0.89, 0);
-    this.mannequinGroup.add(this.pelvisPivot);
-
-    // Sculpted Pelvis
-    this.pelvisMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 18), mat);
-    this.pelvisMesh.scale.set(0.152, 0.115, 0.105);
-    this.pelvisMesh.position.set(0, -0.01, 0);
-    this.pelvisMesh.castShadow = true;
-    this.pelvisMesh.receiveShadow = true;
-    this.pelvisPivot.add(this.pelvisMesh);
-
-    // Torso pivot at waist (y + 0.12 from pelvis -> y = 1.01)
-    this.torsoPivot.position.set(0, 0.12, 0);
-    this.pelvisPivot.add(this.torsoPivot);
-
-    // Waist / Abdomen
-    this.waistMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.112, 0.124, 0.21, 24), mat);
-    this.waistMesh.scale.set(1, 1, 0.74);
-    this.waistMesh.position.set(0, 0.075, 0);
-    this.waistMesh.castShadow = true;
-    this.waistMesh.receiveShadow = true;
-    this.torsoPivot.add(this.waistMesh);
-
-    // Ribcage / Upper Chest
-    this.chestMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 28, 22), mat);
-    this.chestMesh.scale.set(0.148, 0.165, 0.106);
-    this.chestMesh.position.set(0, 0.255, 0.004);
-    this.chestMesh.castShadow = true;
-    this.chestMesh.receiveShadow = true;
-    this.torsoPivot.add(this.chestMesh);
-
-    // Subtle anatomical bust volume (integrated cleanly inside chest collider bounds)
-    this.bustLeft = new THREE.Mesh(new THREE.SphereGeometry(0.050, 18, 14), mat);
-    this.bustLeft.position.set(0.056, 0.235, 0.052);
-    this.bustLeft.scale.set(1.0, 0.9, 0.72);
-    this.torsoPivot.add(this.bustLeft);
-
-    this.bustRight = new THREE.Mesh(new THREE.SphereGeometry(0.050, 18, 14), mat);
-    this.bustRight.position.set(-0.056, 0.235, 0.052);
-    this.bustRight.scale.set(1.0, 0.9, 0.72);
-    this.torsoPivot.add(this.bustRight);
-
-    // Dynamic Clavicle & Trapezius bridges (connect sternum/neck to movable shoulder sockets!)
-    const clavGeo = new THREE.CapsuleGeometry(0.026, 1, 8, 16);
-    clavGeo.rotateZ(Math.PI / 2); // aligned along X
-    this.leftClavicleMesh = new THREE.Mesh(clavGeo, mat);
-    this.rightClavicleMesh = new THREE.Mesh(clavGeo, mat);
-    this.leftClavicleMesh.castShadow = true;
-    this.rightClavicleMesh.castShadow = true;
-    this.torsoPivot.add(this.leftClavicleMesh, this.rightClavicleMesh);
-
-    const trapGeo = new THREE.CapsuleGeometry(0.024, 1, 8, 14);
-    trapGeo.rotateZ(Math.PI / 2);
-    this.leftTrapMesh = new THREE.Mesh(trapGeo, mat);
-    this.rightTrapMesh = new THREE.Mesh(trapGeo, mat);
-    this.torsoPivot.add(this.leftTrapMesh, this.rightTrapMesh);
-
-    // Neck & Head (sculptural artist studio egg-head)
-    this.neckPivot.position.set(0, 0.39, -0.005);
-    this.torsoPivot.add(this.neckPivot);
-
-    const neckMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.048, 0.11, 20), mat);
-    neckMesh.position.set(0, 0.045, 0);
-    neckMesh.castShadow = true;
-    this.neckPivot.add(neckMesh);
-
-    const headMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 28, 22), mat);
-    headMesh.scale.set(0.075, 0.105, 0.086);
-    headMesh.position.set(0, 0.185, 0.008);
-    headMesh.castShadow = true;
-    headMesh.receiveShadow = true;
-    this.neckPivot.add(headMesh);
-
-    // Build Left & Right Arms (Attached to Torso via movable Shoulder Position pivot!)
-    this.buildArm(
-      +1,
-      this.leftShoulderPivot,
-      this.leftUpperArmPivot,
-      this.leftElbowPivot,
-      this.leftWristMarker,
-    );
-    this.buildArm(
-      -1,
-      this.rightShoulderPivot,
-      this.rightUpperArmPivot,
-      this.rightElbowPivot,
-      this.rightWristMarker,
+    this.currentCut = cut;
+    this.humanParts = createSculptedHuman(
+      cut,
+      this.material,
+      this.upperArmLen,
+      this.forearmLen,
+      this.thighLen,
+      this.shinLen,
     );
 
-    // Build Left & Right Legs
-    this.buildLeg(+1, this.leftHipPivot, this.leftKneePivot, this.leftAnklePivot);
-    this.buildLeg(-1, this.rightHipPivot, this.rightKneePivot, this.rightAnklePivot);
-  }
+    // Attach end-effector markers to distal bones
+    this.leftWristMarker.position.set(0, -this.forearmLen, 0);
+    this.rightWristMarker.position.set(0, -this.forearmLen, 0);
+    this.leftAnkleMarker.position.set(0, -this.shinLen, 0);
+    this.rightAnkleMarker.position.set(0, -this.shinLen, 0);
 
-  private buildArm(
-    side: 1 | -1,
-    shoulderPosPivot: THREE.Group,
-    upperArmPivot: THREE.Group,
-    elbowPivot: THREE.Group,
-    wristMarker: THREE.Object3D,
-  ) {
-    const mat = this.material;
-    shoulderPosPivot.position.set(side * 0.175, 0.355, -0.008);
-    this.torsoPivot.add(shoulderPosPivot);
+    this.humanParts.bones.leftForearm.add(this.leftWristMarker);
+    this.humanParts.bones.rightForearm.add(this.rightWristMarker);
+    this.humanParts.bones.leftShin.add(this.leftAnkleMarker);
+    this.humanParts.bones.rightShin.add(this.rightAnkleMarker);
 
-    // Deltoid shoulder ball (moves with shoulder position!)
-    const deltoid = new THREE.Mesh(new THREE.SphereGeometry(0.045, 20, 16), mat);
-    deltoid.scale.set(0.95, 0.96, 0.95);
-    deltoid.castShadow = true;
-    deltoid.receiveShadow = true;
-    shoulderPosPivot.add(deltoid);
-
-    shoulderPosPivot.add(upperArmPivot);
-
-    const upperArm = new THREE.Mesh(createLimbGeometry(0.044, 0.034, this.upperArmLen), mat);
-    upperArm.castShadow = true;
-    upperArm.receiveShadow = true;
-    upperArmPivot.add(upperArm);
-
-    elbowPivot.position.set(0, -this.upperArmLen, 0);
-    upperArmPivot.add(elbowPivot);
-
-    const elbowBall = new THREE.Mesh(new THREE.SphereGeometry(0.034, 16, 12), mat);
-    elbowPivot.add(elbowBall);
-
-    const forearm = new THREE.Mesh(createLimbGeometry(0.034, 0.023, this.forearmLen), mat);
-    forearm.castShadow = true;
-    forearm.receiveShadow = true;
-    elbowPivot.add(forearm);
-
-    wristMarker.position.set(0, -this.forearmLen, 0);
-    elbowPivot.add(wristMarker);
-
-    // Stylized sculpted hand
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), mat);
-    hand.scale.set(0.022, 0.068, 0.036);
-    hand.position.set(0, -0.062, 0.006);
-    hand.castShadow = true;
-    wristMarker.add(hand);
-  }
-
-  private buildLeg(
-    side: 1 | -1,
-    hipPivot: THREE.Group,
-    kneePivot: THREE.Group,
-    anklePivot: THREE.Group,
-  ) {
-    const mat = this.material;
-    hipPivot.position.set(side * 0.095, -0.03, 0);
-    this.pelvisPivot.add(hipPivot);
-
-    const hipBall = new THREE.Mesh(new THREE.SphereGeometry(0.066, 18, 14), mat);
-    hipPivot.add(hipBall);
-
-    const thigh = new THREE.Mesh(createLimbGeometry(0.072, 0.050, this.thighLen), mat);
-    thigh.castShadow = true;
-    thigh.receiveShadow = true;
-    hipPivot.add(thigh);
-
-    kneePivot.position.set(0, -this.thighLen, 0);
-    hipPivot.add(kneePivot);
-
-    const kneeBall = new THREE.Mesh(new THREE.SphereGeometry(0.047, 16, 12), mat);
-    kneePivot.add(kneeBall);
-
-    const shin = new THREE.Mesh(createLimbGeometry(0.048, 0.031, this.shinLen), mat);
-    shin.castShadow = true;
-    shin.receiveShadow = true;
-    kneePivot.add(shin);
-
-    anklePivot.position.set(0, -this.shinLen, 0);
-    kneePivot.add(anklePivot);
-
-    const foot = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.042, 0.175), mat);
-    foot.position.set(0, -0.035, 0.045);
-    foot.castShadow = true;
-    foot.receiveShadow = true;
-    anklePivot.add(foot);
+    this.mannequinGroup.add(
+      this.humanParts.trunkMesh,
+      this.humanParts.leftArmMesh,
+      this.humanParts.rightArmMesh,
+      this.humanParts.leftLegMesh,
+      this.humanParts.rightLegMesh,
+    );
   }
 
   private buildGizmos() {
-    // Skeleton bone lines (10 segments = 20 vertices)
-    const lineGeo = new THREE.BufferGeometry();
-    lineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(24 * 3), 3));
-    const lineMat = new THREE.LineBasicMaterial({
-      color: 0x2563eb,
-      depthTest: false,
-      transparent: true,
-      opacity: 0.9,
-    });
-    this.boneLines = new THREE.LineSegments(lineGeo, lineMat);
-    this.boneLines.renderOrder = 999;
-    this.gizmoGroup.add(this.boneLines);
+    // Bone skeleton lines: solid front pass + subtle dashed behind-body pass (HandRef style!)
+    const posBuf = new Float32Array(28 * 3);
+    const geoFront = new THREE.BufferGeometry();
+    geoFront.setAttribute('position', new THREE.BufferAttribute(posBuf, 3));
 
-    const makeHandle = (
-      id: JointHandleInfo['id'],
-      color: number,
-      isDiamond: boolean,
-      size: number,
-    ) => {
-      const geo = isDiamond
-        ? new THREE.OctahedronGeometry(size, 0)
-        : new THREE.SphereGeometry(size, 16, 12);
-      const mat = new THREE.MeshBasicMaterial({
-        color,
+    const matFront = new THREE.LineBasicMaterial({
+      color: 0x2563eb,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: true,
+    });
+    this.boneLinesFront = new THREE.LineSegments(geoFront, matFront);
+    this.boneLinesFront.renderOrder = 996;
+
+    const geoBack = new THREE.BufferGeometry();
+    geoBack.setAttribute('position', new THREE.BufferAttribute(posBuf, 3));
+    const matBack = new THREE.LineDashedMaterial({
+      color: 0x3b82f6,
+      dashSize: 0.02,
+      gapSize: 0.015,
+      transparent: true,
+      opacity: 0.42,
+      depthTest: false,
+    });
+    this.boneLinesBack = new THREE.LineSegments(geoBack, matBack);
+    this.boneLinesBack.renderOrder = 995;
+
+    this.gizmoGroup.add(this.boneLinesBack, this.boneLinesFront);
+
+    // Joint Dots with generous invisible hit spheres (radius = 0.058m) so grabbing never misses!
+    const jointDefs: Array<{ id: JointGizmoId; color: number; isShoulderPos?: boolean }> = [
+      { id: 'leftShoulderPos', color: 0xf59e0b, isShoulderPos: true },
+      { id: 'rightShoulderPos', color: 0xf59e0b, isShoulderPos: true },
+      { id: 'chest', color: 0x2563eb },
+      { id: 'leftElbow', color: 0x0284c7 },
+      { id: 'rightElbow', color: 0x0284c7 },
+      { id: 'leftWrist', color: 0xef4444 },
+      { id: 'rightWrist', color: 0xef4444 },
+      { id: 'leftKnee', color: 0x0284c7 },
+      { id: 'rightKnee', color: 0x0284c7 },
+    ];
+
+    const invisibleHitMat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      depthTest: false,
+    });
+
+    for (const def of jointDefs) {
+      const grp = new THREE.Group();
+
+      const coreGeo = def.isShoulderPos
+        ? new THREE.OctahedronGeometry(0.028, 0)
+        : new THREE.SphereGeometry(0.020, 16, 12);
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: def.color,
         depthTest: false,
         transparent: true,
-        opacity: 0.95,
+        opacity: 0.96,
       });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.renderOrder = 1000;
-      mesh.userData.handleId = id;
-      this.gizmoGroup.add(mesh);
-      this.handleMeshes[id] = mesh;
-      this.jointHandles.push({ id, mesh });
+      const core = new THREE.Mesh(coreGeo, coreMat);
+      core.renderOrder = 1002;
+      grp.add(core);
+
+      // Outer selection/hover halo ring
+      const ringGeo = new THREE.RingGeometry(0.029, 0.038, 28);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        side: THREE.DoubleSide,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.9,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.renderOrder = 1001;
+      ring.visible = false;
+      grp.add(ring);
+
+      // Generous invisible hit sphere (5.8cm radius!)
+      const hit = new THREE.Mesh(new THREE.SphereGeometry(0.058, 12, 10), invisibleHitMat);
+      hit.renderOrder = 1003;
+      hit.userData = { jointId: def.id, widgetType: 'dot' as GizmoWidgetType };
+      grp.add(hit);
+
+      this.gizmoGroup.add(grp);
+      this.dotVisuals[def.id] = { group: grp, core, ring, hit };
+      this.pickables.push({ jointId: def.id, widgetType: 'dot', hitMesh: hit });
+    }
+
+    // Active Selected Joint Manipulator (Red Bend Arc + Green Twist Ring + Shoulder Position Axis Arrows!)
+    this.gizmoGroup.add(this.activeManipulatorGroup);
+
+    // 1. Red Bend / Raise Arc (180-deg partial torus in YZ plane)
+    const arcRadius = 0.135;
+    const redArcVis = new THREE.Mesh(
+      new THREE.TorusGeometry(arcRadius, 0.0045, 10, 40, Math.PI * 1.15),
+      new THREE.MeshBasicMaterial({ color: 0xef4444, depthTest: false, transparent: true, opacity: 0.92 }),
+    );
+    redArcVis.rotation.y = Math.PI / 2;
+    redArcVis.rotation.x = -Math.PI * 0.57;
+    redArcVis.renderOrder = 1000;
+    this.bendArcGroup.add(redArcVis);
+
+    this.bendArcHit = new THREE.Mesh(
+      new THREE.TorusGeometry(arcRadius, 0.024, 8, 28, Math.PI * 1.15),
+      invisibleHitMat,
+    );
+    this.bendArcHit.rotation.copy(redArcVis.rotation);
+    this.bendArcHit.userData = { jointId: this.selectedJoint, widgetType: 'arcBend' as GizmoWidgetType };
+    this.bendArcGroup.add(this.bendArcHit);
+
+    // 2. Green Side / Swing / Twist Ring (XY plane)
+    const greenRingVis = new THREE.Mesh(
+      new THREE.TorusGeometry(arcRadius * 0.88, 0.0045, 10, 44),
+      new THREE.MeshBasicMaterial({ color: 0x10b981, depthTest: false, transparent: true, opacity: 0.9 }),
+    );
+    greenRingVis.renderOrder = 1000;
+    this.twistRingGroup.add(greenRingVis);
+
+    this.twistRingHit = new THREE.Mesh(
+      new THREE.TorusGeometry(arcRadius * 0.88, 0.022, 8, 28),
+      invisibleHitMat,
+    );
+    this.twistRingHit.userData = { jointId: this.selectedJoint, widgetType: 'arcTwist' as GizmoWidgetType };
+    this.twistRingGroup.add(this.twistRingHit);
+
+    this.activeManipulatorGroup.add(this.bendArcGroup, this.twistRingGroup);
+
+    // 3. Dedicated Shoulder Position 3-Axis Arrows (Elevation Y, Width X, Protraction Z!)
+    const makeAxisArrow = (dir: THREE.Vector3, color: number, widgetType: GizmoWidgetType) => {
+      const grp = new THREE.Group();
+      const len = 0.14;
+      const mat = new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.94 });
+
+      const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.0045, 0.0045, len, 10), mat);
+      shaft.position.y = len / 2;
+      shaft.renderOrder = 1001;
+
+      const tip = new THREE.Mesh(new THREE.ConeGeometry(0.015, 0.036, 12), mat);
+      tip.position.y = len + 0.014;
+      tip.renderOrder = 1001;
+
+      const negTip = new THREE.Mesh(new THREE.ConeGeometry(0.012, 0.028, 12), mat);
+      negTip.rotation.x = Math.PI;
+      negTip.position.y = -0.055;
+      negTip.renderOrder = 1001;
+
+      const negShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.0035, 0.0035, 0.05, 8), mat);
+      negShaft.position.y = -0.025;
+      negShaft.renderOrder = 1001;
+
+      const hit = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, len + 0.09, 10), invisibleHitMat);
+      hit.position.y = (len - 0.03) / 2;
+      hit.userData = { jointId: this.selectedJoint, widgetType };
+
+      grp.add(shaft, tip, negShaft, negTip, hit);
+      grp.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+      this.shoulderAxisGroup.add(grp);
+      return hit;
     };
 
-    // Amber diamonds for Shoulder Position (Clavicle elevation/protraction/width!)
-    makeHandle('leftShoulderPos', 0xf59e0b, true, 0.034);
-    makeHandle('rightShoulderPos', 0xf59e0b, true, 0.034);
+    this.axisYHit = makeAxisArrow(new THREE.Vector3(0, 1, 0), 0xf59e0b, 'axisY'); // Amber: Elevation (Shrug)
+    this.axisXHit = makeAxisArrow(new THREE.Vector3(1, 0, 0), 0x14b8a6, 'axisX'); // Teal: Width
+    this.axisZHit = makeAxisArrow(new THREE.Vector3(0, 0, 1), 0x8b5cf6, 'axisZ'); // Violet: Protraction
 
-    // Blue/Red/Teal handles for chest, elbows, wrists
-    makeHandle('chest', 0x3b82f6, false, 0.024);
-    makeHandle('leftElbow', 0x0ea5e9, false, 0.022);
-    makeHandle('rightElbow', 0x0ea5e9, false, 0.022);
-    makeHandle('leftWrist', 0xef4444, false, 0.022);
-    makeHandle('rightWrist', 0xef4444, false, 0.022);
+    this.activeManipulatorGroup.add(this.shoulderAxisGroup);
 
-    // Shoulder elevation visual rings
-    const ringPts: THREE.Vector3[] = [];
-    for (let i = 0; i <= 32; i++) {
-      const a = (i / 32) * Math.PI * 2;
-      ringPts.push(new THREE.Vector3(Math.cos(a) * 0.058, Math.sin(a) * 0.058, 0));
+    this.pickables.push(
+      { jointId: this.selectedJoint, widgetType: 'arcBend', hitMesh: this.bendArcHit },
+      { jointId: this.selectedJoint, widgetType: 'arcTwist', hitMesh: this.twistRingHit },
+      { jointId: this.selectedJoint, widgetType: 'axisY', hitMesh: this.axisYHit },
+      { jointId: this.selectedJoint, widgetType: 'axisX', hitMesh: this.axisXHit },
+      { jointId: this.selectedJoint, widgetType: 'axisZ', hitMesh: this.axisZHit },
+    );
+  }
+
+  public setSelectedJoint(id: JointGizmoId) {
+    this.selectedJoint = id;
+    this.bendArcHit.userData.jointId = id;
+    this.twistRingHit.userData.jointId = id;
+    this.axisYHit.userData.jointId = id;
+    this.axisXHit.userData.jointId = id;
+    this.axisZHit.userData.jointId = id;
+    this.updateGizmos();
+  }
+
+  public setHoveredJoint(id: JointGizmoId | null) {
+    if (this.hoveredJoint === id) return;
+    this.hoveredJoint = id;
+    this.updateGizmoHighlights();
+  }
+
+  public orientGizmoRingsToCamera(camera: THREE.Camera) {
+    for (const id of Object.keys(this.dotVisuals) as JointGizmoId[]) {
+      this.dotVisuals[id].ring.quaternion.copy(camera.quaternion);
     }
-    const ringGeo = new THREE.BufferGeometry().setFromPoints(ringPts);
-    const ringMat = new THREE.LineBasicMaterial({
-      color: 0xf59e0b,
-      depthTest: false,
-      transparent: true,
-      opacity: 0.65,
-    });
-    const leftRing = new THREE.Line(ringGeo, ringMat);
-    const rightRing = new THREE.Line(ringGeo, ringMat);
-    leftRing.renderOrder = 998;
-    rightRing.renderOrder = 998;
-    this.ringMeshes.push(leftRing, rightRing);
-    this.gizmoGroup.add(leftRing, rightRing);
   }
 
   public updatePose(pose: BodyPose, cut: 'womens' | 'mens' = 'womens') {
-    this.currentCut = cut;
+    if (cut !== this.currentCut) {
+      this.buildHumanMesh(cut);
+    }
+
     const isMens = cut === 'mens';
+    const baseShoulderX = isMens ? 0.198 : 0.168;
+    const baseShoulderY = isMens ? 1.368 : 1.352;
+    const chestRX = isMens ? 0.168 : 0.145;
+    const chestRZ = isMens ? 0.112 : 0.104;
+    const waistRX = isMens ? 0.132 : 0.111;
+    const waistRZ = isMens ? 0.095 : 0.083;
+    const hipRX = isMens ? 0.154 : 0.162;
+    const hipRZ = isMens ? 0.102 : 0.106;
 
-    // Update proportions by cut
-    const baseShoulderX = isMens ? 0.205 : 0.175;
-    const baseShoulderY = isMens ? 0.368 : 0.352;
-    const chestRX = isMens ? 0.168 : 0.146;
-    const chestRZ = isMens ? 0.114 : 0.104;
-    const waistRX = isMens ? 0.132 : 0.108;
-    const waistRZ = isMens ? 0.098 : 0.084;
-    const hipRX = isMens ? 0.154 : 0.158;
-    const hipRZ = isMens ? 0.106 : 0.112;
-
-    this.chestMesh.scale.set(chestRX, 0.165, chestRZ);
-    this.waistMesh.scale.set(waistRX / 0.118, 1, waistRZ / 0.118);
-    this.pelvisMesh.scale.set(hipRX, 0.115, hipRZ);
-    this.bustLeft.visible = !isMens;
-    this.bustRight.visible = !isMens;
+    const B = this.humanParts.bones;
 
     // Pelvis transform
-    this.pelvisPivot.position.set(
-      pose.pelvis.sideBend * 0.002,
+    B.pelvis.position.set(
+      pose.pelvis.sideBend * 0.0022,
       0.89 + pose.pelvis.heightOffset * 0.01,
       0,
     );
-    this.pelvisPivot.rotation.set(
+    B.pelvis.rotation.set(
       pose.pelvis.bend * DEG2RAD,
       0,
-      pose.pelvis.sideBend * DEG2RAD * 0.5,
+      pose.pelvis.sideBend * DEG2RAD * 0.55,
     );
 
-    // Torso transform
-    this.torsoPivot.rotation.set(
-      pose.torso.bend * DEG2RAD,
-      pose.torso.twist * DEG2RAD,
-      -pose.torso.sideBend * DEG2RAD,
+    // Split torso rotation cleanly across spine (45%) & chest (55%) for natural human S-curve!
+    B.spine.rotation.set(
+      pose.torso.bend * DEG2RAD * 0.45,
+      pose.torso.twist * DEG2RAD * 0.45,
+      -pose.torso.sideBend * DEG2RAD * 0.45,
+    );
+    B.chest.rotation.set(
+      pose.torso.bend * DEG2RAD * 0.55,
+      pose.torso.twist * DEG2RAD * 0.55,
+      -pose.torso.sideBend * DEG2RAD * 0.55,
     );
 
-    // Counter-balance head subtly so mannequin stays poised
-    this.neckPivot.rotation.set(
-      -pose.torso.bend * DEG2RAD * 0.35,
+    // Subtle poised neck & head counterbalance
+    B.neck.rotation.set(
+      -pose.torso.bend * DEG2RAD * 0.3,
       -pose.torso.twist * DEG2RAD * 0.25,
-      pose.torso.sideBend * DEG2RAD * 0.35,
+      pose.torso.sideBend * DEG2RAD * 0.3,
     );
+    B.head.rotation.set(0, 0, 0);
 
-    // Apply Left & Right Arm + SHOULDER POSITION (clavicle offset!)
+    // Left & Right Arms + SHOULDER POSITION (Clavicle offset!)
     this.applyArmPose(
       +1,
       pose.leftArm,
       baseShoulderX,
       baseShoulderY,
-      this.leftShoulderPivot,
-      this.leftUpperArmPivot,
-      this.leftElbowPivot,
-      this.leftClavicleMesh,
-      this.leftTrapMesh,
+      B.leftClavicle,
+      B.leftUpperArm,
+      B.leftForearm,
     );
     this.applyArmPose(
       -1,
       pose.rightArm,
       baseShoulderX,
       baseShoulderY,
-      this.rightShoulderPivot,
-      this.rightUpperArmPivot,
-      this.rightElbowPivot,
-      this.rightClavicleMesh,
-      this.rightTrapMesh,
+      B.rightClavicle,
+      B.rightUpperArm,
+      B.rightForearm,
     );
 
-    // Apply Left & Right Legs
-    this.applyLegPose(+1, pose.leftLeg, this.leftHipPivot, this.leftKneePivot, this.leftAnklePivot);
-    this.applyLegPose(-1, pose.rightLeg, this.rightHipPivot, this.rightKneePivot, this.rightAnklePivot);
+    // Left & Right Legs
+    this.applyLegPose(+1, pose.leftLeg, B.leftThigh, B.leftShin);
+    this.applyLegPose(-1, pose.rightLeg, B.rightThigh, B.rightShin);
 
-    // Force matrix update
     this.root.updateMatrixWorld(true);
+    this.humanParts.skeleton.update();
 
-    // Recompute landmarks, colliders, and gizmos
     this.computeLandmarks(chestRX, chestRZ, waistRX, waistRZ, hipRX, hipRZ, baseShoulderX);
     this.rebuildColliders();
     this.updateGizmos();
@@ -505,82 +484,56 @@ export class MannequinRig {
     arm: ArmPose,
     baseShoulderX: number,
     baseShoulderY: number,
-    shoulderPivot: THREE.Group,
-    upperArmPivot: THREE.Group,
-    elbowPivot: THREE.Group,
-    clavicleMesh: THREE.Mesh,
-    trapMesh: THREE.Mesh,
+    clavBone: THREE.Bone,
+    upperBone: THREE.Bone,
+    foreBone: THREE.Bone,
   ) {
     const elevM = arm.shoulderPos.elevation * 0.01;
     const protM = arm.shoulderPos.protraction * 0.01;
     const widthM = arm.shoulderPos.width * 0.01;
 
-    // Slight natural lateral compression when shrugging high or protracting deeply
+    // Physical clavicle translation (relative to chest at y = 1.25)
     const sx = side * (baseShoulderX + widthM - Math.abs(protM) * 0.14);
-    const sy = baseShoulderY + elevM;
-    const sz = -0.008 + protM;
+    const sy = baseShoulderY - 1.25 + elevM;
+    const sz = -0.006 + protM;
+    clavBone.position.set(sx, sy, sz);
+    // Subtle anatomical scapular tilt when shrugging
+    clavBone.rotation.set(protM * 1.4, -side * protM * 1.6, side * elevM * 2.2);
 
-    shoulderPivot.position.set(sx, sy, sz);
-
-    // Stretch and aim clavicle mesh from sternum notch to shoulder joint
-    const sternum = new THREE.Vector3(side * 0.025, 0.352, 0.036);
-    const target = new THREE.Vector3(sx, sy, sz);
-    this.orientBridgeMesh(clavicleMesh, sternum, target, 0.024);
-
-    // Trapezius slope from neck side to shoulder top (kept neatly below collar rim)
-    const neckSide = new THREE.Vector3(side * 0.038, 0.398, -0.010);
-    const shoulderTop = new THREE.Vector3(sx * 0.88, sy + 0.012, sz - 0.008);
-    this.orientBridgeMesh(trapMesh, neckSide, shoulderTop, 0.024);
-
-    // Shoulder rotation (Euler ZXY-like natural anatomical order)
-    // Raise front: rotate X negative (lifts arm forward from -Y toward +Z)
-    // Raise side: rotate Z (left side +1: positive Z lifts arm out to +X; right side -1: negative Z lifts arm out to -X)
-    // Inward turn: rotate Y
-    upperArmPivot.rotation.order = 'ZXY';
-    upperArmPivot.rotation.set(
+    // Glenohumeral shoulder rotation
+    upperBone.rotation.order = 'ZXY';
+    upperBone.rotation.set(
       -arm.shoulderRaiseFront * DEG2RAD,
       -side * arm.shoulderInwardTurn * DEG2RAD,
       side * arm.shoulderRaiseSide * DEG2RAD,
     );
 
-    // Elbow flexion (rotates forward around -X) & forearm pronation (around Y)
-    elbowPivot.rotation.order = 'XYZ';
-    elbowPivot.rotation.set(
+    // Elbow flexion & forearm pronation
+    foreBone.rotation.order = 'XYZ';
+    foreBone.rotation.set(
       -arm.elbowBend * DEG2RAD,
       -side * arm.elbowPronation * DEG2RAD,
       0,
     );
   }
 
-  private orientBridgeMesh(mesh: THREE.Mesh, from: THREE.Vector3, to: THREE.Vector3, radius: number) {
-    const dir = new THREE.Vector3().subVectors(to, from);
-    const len = Math.max(0.03, dir.length());
-    mesh.position.copy(from).addScaledVector(dir, 0.5);
-    const xAxis = new THREE.Vector3(1, 0, 0);
-    mesh.quaternion.setFromUnitVectors(xAxis, dir.normalize());
-    // CapsuleGeometry(r, 1) has total height ~ 1 + 2*r; scale X to span len
-    mesh.scale.set(len * 0.85, radius / 0.032, radius / 0.032);
-  }
-
   private applyLegPose(
     side: 1 | -1,
     leg: LegPose,
-    hipPivot: THREE.Group,
-    kneePivot: THREE.Group,
-    anklePivot: THREE.Group,
+    thighBone: THREE.Bone,
+    shinBone: THREE.Bone,
   ) {
-    hipPivot.rotation.order = 'ZXY';
-    hipPivot.rotation.set(
+    thighBone.rotation.order = 'ZXY';
+    thighBone.rotation.set(
       -leg.hipRaiseFront * DEG2RAD,
       -side * leg.hipInwardTurn * DEG2RAD,
       side * leg.hipRaiseSide * DEG2RAD,
     );
-    kneePivot.rotation.set(leg.kneeBend * DEG2RAD, 0, 0);
-    anklePivot.rotation.set(leg.ankleTilt * DEG2RAD, 0, 0);
+    shinBone.rotation.set(leg.kneeBend * DEG2RAD, 0, 0);
   }
 
-  private getWorldPos(obj: THREE.Object3D, localOffset?: THREE.Vector3): THREE.Vector3 {
-    const v = localOffset ? localOffset.clone() : new THREE.Vector3();
+  private getWorldPos(obj: THREE.Object3D, offset?: THREE.Vector3): THREE.Vector3 {
+    const v = offset ? offset.clone() : new THREE.Vector3();
     return obj.localToWorld(v);
   }
 
@@ -599,39 +552,40 @@ export class MannequinRig {
     hipRZ: number,
     baseShoulderX: number,
   ) {
-    const neckBase = this.getWorldPos(this.torsoPivot, new THREE.Vector3(0, 0.39, 0));
-    const leftShoulder = this.getWorldPos(this.leftShoulderPivot);
-    const rightShoulder = this.getWorldPos(this.rightShoulderPivot);
+    const B = this.humanParts.bones;
+    const neckBase = this.getWorldPos(B.neck);
+    const leftShoulder = this.getWorldPos(B.leftUpperArm);
+    const rightShoulder = this.getWorldPos(B.rightUpperArm);
 
     this.landmarks = {
-      pelvis: this.getWorldPos(this.pelvisPivot),
-      pelvisQuat: this.getWorldQuat(this.pelvisPivot),
-      waist: this.getWorldPos(this.torsoPivot, new THREE.Vector3(0, 0.06, 0)),
-      chest: this.getWorldPos(this.torsoPivot, new THREE.Vector3(0, 0.255, 0)),
-      torsoQuat: this.getWorldQuat(this.torsoPivot),
+      pelvis: this.getWorldPos(B.pelvis),
+      pelvisQuat: this.getWorldQuat(B.pelvis),
+      waist: this.getWorldPos(B.spine, new THREE.Vector3(0, 0.04, 0)),
+      chest: this.getWorldPos(B.chest),
+      torsoQuat: this.getWorldQuat(B.chest),
       neckBase,
-      neckTop: this.getWorldPos(this.neckPivot, new THREE.Vector3(0, 0.095, 0)),
-      head: this.getWorldPos(this.neckPivot, new THREE.Vector3(0, 0.185, 0.012)),
+      neckTop: this.getWorldPos(B.head, new THREE.Vector3(0, -0.02, 0)),
+      head: this.getWorldPos(B.head, new THREE.Vector3(0, 0.08, 0.01)),
       leftClavicleMid: neckBase.clone().lerp(leftShoulder, 0.52),
       rightClavicleMid: neckBase.clone().lerp(rightShoulder, 0.52),
       leftShoulder,
       rightShoulder,
-      leftUpperArmQuat: this.getWorldQuat(this.leftUpperArmPivot),
-      rightUpperArmQuat: this.getWorldQuat(this.rightUpperArmPivot),
-      leftElbow: this.getWorldPos(this.leftElbowPivot),
-      rightElbow: this.getWorldPos(this.rightElbowPivot),
-      leftForearmQuat: this.getWorldQuat(this.leftElbowPivot),
-      rightForearmQuat: this.getWorldQuat(this.rightElbowPivot),
+      leftUpperArmQuat: this.getWorldQuat(B.leftUpperArm),
+      rightUpperArmQuat: this.getWorldQuat(B.rightUpperArm),
+      leftElbow: this.getWorldPos(B.leftForearm),
+      rightElbow: this.getWorldPos(B.rightForearm),
+      leftForearmQuat: this.getWorldQuat(B.leftForearm),
+      rightForearmQuat: this.getWorldQuat(B.rightForearm),
       leftWrist: this.getWorldPos(this.leftWristMarker),
       rightWrist: this.getWorldPos(this.rightWristMarker),
-      leftHip: this.getWorldPos(this.leftHipPivot),
-      rightHip: this.getWorldPos(this.rightHipPivot),
-      leftKnee: this.getWorldPos(this.leftKneePivot),
-      rightKnee: this.getWorldPos(this.rightKneePivot),
-      leftAnkle: this.getWorldPos(this.leftAnklePivot),
-      rightAnkle: this.getWorldPos(this.rightAnklePivot),
-      leftThighQuat: this.getWorldQuat(this.leftHipPivot),
-      rightThighQuat: this.getWorldQuat(this.rightHipPivot),
+      leftHip: this.getWorldPos(B.leftThigh),
+      rightHip: this.getWorldPos(B.rightThigh),
+      leftKnee: this.getWorldPos(B.leftShin),
+      rightKnee: this.getWorldPos(B.rightShin),
+      leftAnkle: this.getWorldPos(this.leftAnkleMarker),
+      rightAnkle: this.getWorldPos(this.rightAnkleMarker),
+      leftThighQuat: this.getWorldQuat(B.leftThigh),
+      rightThighQuat: this.getWorldQuat(B.rightThigh),
       shoulderHalfWidth: baseShoulderX,
       chestRadiusX: chestRX,
       chestRadiusZ: chestRZ,
@@ -673,30 +627,30 @@ export class MannequinRig {
       list.push({ type: 'sphere', a: a.clone(), r, tag });
     };
 
-    // Torso, Waist, Pelvis, Neck, Head (generous margin so cloth never clips visible mannequin)
-    addEllipsoid(L.chest, L.chestRadiusX + 0.016, 0.172, L.chestRadiusZ + 0.018, L.torsoQuat, 'torso');
-    addEllipsoid(L.waist, L.waistRadiusX + 0.014, 0.118, L.waistRadiusZ + 0.016, L.torsoQuat, 'waist');
+    // Sculpted human body colliders with safe cloth offset margin (covers bust & clavicles cleanly!)
+    addEllipsoid(L.chest, L.chestRadiusX + 0.018, 0.168, L.chestRadiusZ + 0.034, L.torsoQuat, 'torso');
+    addEllipsoid(L.waist, L.waistRadiusX + 0.016, 0.118, L.waistRadiusZ + 0.018, L.torsoQuat, 'waist');
     addEllipsoid(L.pelvis, L.hipRadiusX + 0.015, 0.128, L.hipRadiusZ + 0.018, L.pelvisQuat, 'pelvis');
     addCapsule(L.neckBase, L.neckTop, 0.052, 'neck');
     addSphere(L.head, 0.095, 'head');
 
-    // Movable Shoulders & Clavicles (reacts directly to Shoulder Position!)
-    addSphere(L.leftShoulder, 0.056, 'leftShoulder');
-    addSphere(L.rightShoulder, 0.056, 'rightShoulder');
+    // Movable Shoulders & Clavicles
+    addSphere(L.leftShoulder, 0.055, 'leftShoulder');
+    addSphere(L.rightShoulder, 0.055, 'rightShoulder');
     addCapsule(L.neckBase, L.leftShoulder, 0.036, 'leftClavicle');
     addCapsule(L.neckBase, L.rightShoulder, 0.036, 'rightClavicle');
 
     // Arms
-    addCapsule(L.leftShoulder, L.leftElbow, 0.046, 'leftUpperArm');
-    addCapsule(L.rightShoulder, L.rightElbow, 0.046, 'rightUpperArm');
-    addCapsule(L.leftElbow, L.leftWrist, 0.034, 'leftForearm');
-    addCapsule(L.rightElbow, L.rightWrist, 0.034, 'rightForearm');
+    addCapsule(L.leftShoulder, L.leftElbow, 0.048, 'leftUpperArm');
+    addCapsule(L.rightShoulder, L.rightElbow, 0.048, 'rightUpperArm');
+    addCapsule(L.leftElbow, L.leftWrist, 0.037, 'leftForearm');
+    addCapsule(L.rightElbow, L.rightWrist, 0.037, 'rightForearm');
 
     // Legs
-    addCapsule(L.leftHip, L.leftKnee, 0.070, 'leftThigh');
-    addCapsule(L.rightHip, L.rightKnee, 0.070, 'rightThigh');
-    addCapsule(L.leftKnee, L.leftAnkle, 0.048, 'leftShin');
-    addCapsule(L.rightKnee, L.rightAnkle, 0.048, 'rightShin');
+    addCapsule(L.leftHip, L.leftKnee, 0.072, 'leftThigh');
+    addCapsule(L.rightHip, L.rightKnee, 0.072, 'rightThigh');
+    addCapsule(L.leftKnee, L.leftAnkle, 0.050, 'leftShin');
+    addCapsule(L.rightKnee, L.rightAnkle, 0.050, 'rightShin');
 
     this.colliders = list;
   }
@@ -705,9 +659,24 @@ export class MannequinRig {
     return this.colliders;
   }
 
-  private updateGizmos() {
+  public getJointWorldPosition(id: JointGizmoId): THREE.Vector3 {
     const L = this.landmarks;
-    const posAttr = this.boneLines.geometry.getAttribute('position') as THREE.BufferAttribute;
+    switch (id) {
+      case 'leftShoulderPos': return L.leftShoulder;
+      case 'rightShoulderPos': return L.rightShoulder;
+      case 'chest': return L.chest;
+      case 'leftElbow': return L.leftElbow;
+      case 'rightElbow': return L.rightElbow;
+      case 'leftWrist': return L.leftWrist;
+      case 'rightWrist': return L.rightWrist;
+      case 'leftKnee': return L.leftKnee;
+      case 'rightKnee': return L.rightKnee;
+    }
+  }
+
+  private updateGizmos() {
+    if (!this.landmarks) return;
+    const L = this.landmarks;
     const pts: THREE.Vector3[] = [
       L.pelvis, L.waist,
       L.waist, L.chest,
@@ -720,22 +689,59 @@ export class MannequinRig {
       L.rightElbow, L.rightWrist,
       L.pelvis, L.leftHip,
       L.leftHip, L.leftKnee,
+      L.leftKnee, L.leftAnkle,
       L.pelvis, L.rightHip,
+      L.rightHip, L.rightKnee,
     ];
+
+    const frontAttr = this.boneLinesFront.geometry.getAttribute('position') as THREE.BufferAttribute;
     for (let i = 0; i < pts.length; i++) {
-      posAttr.setXYZ(i, pts[i].x, pts[i].y, pts[i].z);
+      frontAttr.setXYZ(i, pts[i].x, pts[i].y, pts[i].z);
     }
-    posAttr.needsUpdate = true;
+    frontAttr.needsUpdate = true;
+    this.boneLinesBack.geometry.getAttribute('position').needsUpdate = true;
+    this.boneLinesBack.computeLineDistances();
 
-    this.handleMeshes.leftShoulderPos.position.copy(L.leftShoulder);
-    this.handleMeshes.rightShoulderPos.position.copy(L.rightShoulder);
-    this.handleMeshes.chest.position.copy(L.chest);
-    this.handleMeshes.leftElbow.position.copy(L.leftElbow);
-    this.handleMeshes.rightElbow.position.copy(L.rightElbow);
-    this.handleMeshes.leftWrist.position.copy(L.leftWrist);
-    this.handleMeshes.rightWrist.position.copy(L.rightWrist);
+    // Update all joint dot positions
+    for (const id of Object.keys(this.dotVisuals) as JointGizmoId[]) {
+      this.dotVisuals[id].group.position.copy(this.getJointWorldPosition(id));
+    }
 
-    this.ringMeshes[0].position.copy(L.leftShoulder);
-    this.ringMeshes[1].position.copy(L.rightShoulder);
+    // Position the Active Selected Joint's Interactive Arcs / Shoulder Axis Arrows!
+    const selPos = this.getJointWorldPosition(this.selectedJoint);
+    this.activeManipulatorGroup.position.copy(selPos);
+
+    const isShoulderPos =
+      this.selectedJoint === 'leftShoulderPos' || this.selectedJoint === 'rightShoulderPos';
+    this.shoulderAxisGroup.visible = isShoulderPos;
+    this.bendArcGroup.visible = !isShoulderPos;
+    this.twistRingGroup.visible = !isShoulderPos;
+
+    if (isShoulderPos) {
+      // Orient X arrow outward for Left (+X) vs Right (-X)
+      this.shoulderAxisGroup.quaternion.copy(L.torsoQuat);
+    } else if (this.selectedJoint === 'leftElbow' || this.selectedJoint === 'leftWrist') {
+      this.activeManipulatorGroup.quaternion.copy(L.leftUpperArmQuat);
+    } else if (this.selectedJoint === 'rightElbow' || this.selectedJoint === 'rightWrist') {
+      this.activeManipulatorGroup.quaternion.copy(L.rightUpperArmQuat);
+    } else {
+      this.activeManipulatorGroup.quaternion.copy(L.torsoQuat);
+    }
+
+    this.updateGizmoHighlights();
+  }
+
+  private updateGizmoHighlights() {
+    for (const id of Object.keys(this.dotVisuals) as JointGizmoId[]) {
+      const item = this.dotVisuals[id];
+      const isSelected = id === this.selectedJoint;
+      const isHovered = id === this.hoveredJoint;
+      item.ring.visible = isSelected || isHovered;
+      (item.ring.material as THREE.MeshBasicMaterial).color.setHex(
+        isSelected ? 0x111827 : 0x38bdf8,
+      );
+      const scale = isSelected ? 1.22 : isHovered ? 1.15 : 1.0;
+      item.core.scale.setScalar(scale);
+    }
   }
 }

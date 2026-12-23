@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Camera, FolderOpen, Hand, Save } from 'lucide-react';
 import {
+  ArmPose,
   BodyPose,
   CameraPreset,
   ClothToolMode,
@@ -10,6 +11,7 @@ import {
   GarmentOptions,
   HandState,
   Language,
+  LegPose,
   LightingSettings,
   SavedFoldsPayload,
   ShadingSettings,
@@ -17,7 +19,7 @@ import {
   ViewSettings,
   WindSettings,
 } from '../types/simulator';
-import { MannequinRig } from '../engine/mannequinRig';
+import { GizmoWidgetType, JointGizmoId, MannequinRig } from '../engine/mannequinRig';
 import { ClothSolver } from '../engine/clothSolver';
 import { buildGarment } from '../engine/garmentBuilders';
 import { HandsSceneRig } from '../engine/handBuilder';
@@ -38,6 +40,8 @@ interface Viewport3DProps {
   garmentOptions: GarmentOptions;
   clothBuildVersion: number;
   pose: BodyPose;
+  selectedJoint: JointGizmoId;
+  onSelectJoint: (id: JointGizmoId) => void;
   onChangePose: (next: BodyPose) => void;
   wind: WindSettings;
   shading: ShadingSettings;
@@ -64,6 +68,50 @@ function resolvePalette(garmentId: GarmentId, opts: GarmentOptions) {
   };
 }
 
+function lerpArm(cur: ArmPose, target: ArmPose, alpha: number) {
+  cur.shoulderPos.elevation += (target.shoulderPos.elevation - cur.shoulderPos.elevation) * alpha;
+  cur.shoulderPos.protraction += (target.shoulderPos.protraction - cur.shoulderPos.protraction) * alpha;
+  cur.shoulderPos.width += (target.shoulderPos.width - cur.shoulderPos.width) * alpha;
+  cur.shoulderRaiseFront += (target.shoulderRaiseFront - cur.shoulderRaiseFront) * alpha;
+  cur.shoulderRaiseSide += (target.shoulderRaiseSide - cur.shoulderRaiseSide) * alpha;
+  cur.shoulderInwardTurn += (target.shoulderInwardTurn - cur.shoulderInwardTurn) * alpha;
+  cur.elbowBend += (target.elbowBend - cur.elbowBend) * alpha;
+  cur.elbowPronation += (target.elbowPronation - cur.elbowPronation) * alpha;
+}
+
+function lerpLeg(cur: LegPose, target: LegPose, alpha: number) {
+  cur.hipRaiseFront += (target.hipRaiseFront - cur.hipRaiseFront) * alpha;
+  cur.hipRaiseSide += (target.hipRaiseSide - cur.hipRaiseSide) * alpha;
+  cur.hipInwardTurn += (target.hipInwardTurn - cur.hipInwardTurn) * alpha;
+  cur.kneeBend += (target.kneeBend - cur.kneeBend) * alpha;
+  cur.ankleTilt += (target.ankleTilt - cur.ankleTilt) * alpha;
+}
+
+function lerpBodyPose(cur: BodyPose, target: BodyPose, alpha: number) {
+  cur.torso.bend += (target.torso.bend - cur.torso.bend) * alpha;
+  cur.torso.sideBend += (target.torso.sideBend - cur.torso.sideBend) * alpha;
+  cur.torso.twist += (target.torso.twist - cur.torso.twist) * alpha;
+  cur.pelvis.bend += (target.pelvis.bend - cur.pelvis.bend) * alpha;
+  cur.pelvis.sideBend += (target.pelvis.sideBend - cur.pelvis.sideBend) * alpha;
+  cur.pelvis.heightOffset += (target.pelvis.heightOffset - cur.pelvis.heightOffset) * alpha;
+  lerpArm(cur.leftArm, target.leftArm, alpha);
+  lerpArm(cur.rightArm, target.rightArm, alpha);
+  lerpLeg(cur.leftLeg, target.leftLeg, alpha);
+  lerpLeg(cur.rightLeg, target.rightLeg, alpha);
+}
+
+const JOINT_LABELS: Record<JointGizmoId, { en: string; vi: string }> = {
+  leftShoulderPos: { en: 'Left Shoulder Position', vi: 'Vị trí Vai Trái' },
+  rightShoulderPos: { en: 'Right Shoulder Position', vi: 'Vị trí Vai Phải' },
+  chest: { en: 'Chest / Torso', vi: 'Ngực / Thân trên' },
+  leftElbow: { en: 'Left Upper Arm / Elbow', vi: 'Cánh tay / Khuỷu Trái' },
+  rightElbow: { en: 'Right Upper Arm / Elbow', vi: 'Cánh tay / Khuỷu Phải' },
+  leftWrist: { en: 'Left Forearm / Wrist', vi: 'Cẳng tay / Cổ tay Trái' },
+  rightWrist: { en: 'Right Forearm / Wrist', vi: 'Cẳng tay / Cổ tay Phải' },
+  leftKnee: { en: 'Left Hip / Knee', vi: 'Đùi / Gối Trái' },
+  rightKnee: { en: 'Right Hip / Knee', vi: 'Đùi / Gối Phải' },
+};
+
 export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
   (
     {
@@ -73,6 +121,8 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       garmentOptions,
       clothBuildVersion,
       pose,
+      selectedJoint,
+      onSelectJoint,
       onChangePose,
       wind,
       shading,
@@ -90,35 +140,45 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
 
     const [clothTool, setClothTool] = useState<ClothToolMode>('orbit');
     const [toastMsg, setToastMsg] = useState<string | null>(null);
+    const [dragHudText, setDragHudText] = useState<string | null>(null);
+    const [cursorStyle, setCursorStyle] = useState<'grab' | 'pointer' | 'grabbing'>('grab');
 
-    // Live refs for the 60fps animation loop
+    // Smoothed live pose for graceful cloth transition when switching pose presets
+    const animatedPoseRef = useRef<BodyPose>(JSON.parse(JSON.stringify(pose)));
+
     const stateRef = useRef({
       subject,
       garmentId,
       garmentOptions,
       pose,
+      selectedJoint,
       wind,
       shading,
       lighting,
       view,
       handState,
       clothTool,
+      lang,
     });
     stateRef.current = {
       subject,
       garmentId,
       garmentOptions,
       pose,
+      selectedJoint,
       wind,
       shading,
       lighting,
       view,
       handState,
       clothTool,
+      lang,
     };
 
     const poseCallbackRef = useRef(onChangePose);
     poseCallbackRef.current = onChangePose;
+    const selectJointRef = useRef(onSelectJoint);
+    selectJointRef.current = onSelectJoint;
 
     const engineRef = useRef<{
       pipeline: StudioRenderPipeline;
@@ -138,13 +198,13 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       const eng = engineRef.current;
       if (!eng) return;
       const st = stateRef.current;
-      eng.mannequin.updatePose(st.pose, st.garmentOptions.cut);
+      animatedPoseRef.current = JSON.parse(JSON.stringify(st.pose));
+      eng.mannequin.updatePose(animatedPoseRef.current, st.garmentOptions.cut);
       const built = buildGarment(st.garmentId, eng.mannequin.landmarks, st.garmentOptions);
       const palette = resolvePalette(st.garmentId, st.garmentOptions);
       eng.cloth.loadGarment(built, eng.mannequin.landmarks, palette, st.garmentOptions.creases);
-      // Warm-start relaxation (18 quick substeps so initial folds settle immediately!)
-      const calmWind: WindSettings = { ...st.wind, freeze: false, speed: Math.min(st.wind.speed, 0.5) };
-      for (let i = 0; i < 16; i++) {
+      const calmWind: WindSettings = { ...st.wind, freeze: false, speed: Math.min(st.wind.speed, 0.3) };
+      for (let i = 0; i < 18; i++) {
         eng.cloth.step(
           1 / 60,
           eng.mannequin.landmarks,
@@ -182,7 +242,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       },
     }));
 
-    // Initialize Three.js scene, camera, controls, mannequin, cloth solver & hands
+    // Initialize Three.js engine & HandRef-grade interactive 3D Gizmos
     useEffect(() => {
       const container = containerRef.current;
       const canvas = canvasRef.current;
@@ -190,7 +250,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
 
       const pipeline = new StudioRenderPipeline(canvas);
       const camera = new THREE.PerspectiveCamera(36, 1, 0.08, 40);
-      camera.position.set(0.32, 1.16, 3.35);
+      camera.position.set(0.35, 1.16, 3.35);
 
       const controls = new OrbitControls(camera, canvas);
       controls.target.set(0, 0.86, 0);
@@ -198,6 +258,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       controls.dampingFactor = 0.08;
       controls.minDistance = 0.65;
       controls.maxDistance = 7.5;
+      controls.maxPolarAngle = Math.PI * 0.96;
       controls.update();
 
       const mannequin = new MannequinRig();
@@ -206,7 +267,6 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       hands.group.visible = false;
 
       pipeline.scene.add(mannequin.root, cloth.group, hands.group);
-
       engineRef.current = { pipeline, camera, controls, mannequin, cloth, hands };
 
       const handleResize = () => {
@@ -219,24 +279,48 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       const resizeObserver = new ResizeObserver(handleResize);
       resizeObserver.observe(container);
 
-      // Initial build
       rebuildActiveGarment();
 
-      // Pointer interactions: Pull Fabric & 3D Shoulder/Joint Gizmo Dragging
+      // Raycasting for 3D Joint Dots, Red/Green Arcs, Shoulder Axis Arrows, and Pull Fabric
       const raycaster = new THREE.Raycaster();
       const pointerNDC = new THREE.Vector2();
       const dragPlane = new THREE.Plane();
       const intersectPt = new THREE.Vector3();
 
       let activeMode: 'none' | 'pull' | 'joint' = 'none';
-      let draggedJointId: string | null = null;
+      let draggedJointId: JointGizmoId | null = null;
+      let draggedWidget: GizmoWidgetType = 'dot';
       let dragStartPos = new THREE.Vector3();
+      let dragStartClientX = 0;
+      let dragStartClientY = 0;
       let dragStartPose: BodyPose | null = null;
 
       const setPointerFromEvent = (e: PointerEvent) => {
         const rect = canvas.getBoundingClientRect();
         pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      };
+
+      const getActivePickMeshes = (): THREE.Mesh[] => {
+        const out: THREE.Mesh[] = [];
+        for (const p of mannequin.pickables) {
+          // Only pick visible manipulator widgets
+          if (p.widgetType === 'dot') {
+            out.push(p.hitMesh);
+          } else {
+            let vis = true;
+            let obj: THREE.Object3D | null = p.hitMesh;
+            while (obj) {
+              if (!obj.visible) {
+                vis = false;
+                break;
+              }
+              obj = obj.parent;
+            }
+            if (vis) out.push(p.hitMesh);
+          }
+        }
+        return out;
       };
 
       const onPointerDown = (e: PointerEvent) => {
@@ -246,21 +330,35 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         setPointerFromEvent(e);
         raycaster.setFromCamera(pointerNDC, camera);
 
-        // 1. Check 3D Joint Gizmo Handles first when Joints overlay is visible!
+        // 1. Check 3D Joint Gizmos first when Joints overlay is visible!
         if (st.view.showJoints) {
-          const handleMeshes = mannequin.jointHandles.map((h) => h.mesh);
-          const hits = raycaster.intersectObjects(handleMeshes, false);
+          const hits = raycaster.intersectObjects(getActivePickMeshes(), false);
           if (hits.length > 0) {
-            const hit = hits[0];
-            draggedJointId = hit.object.userData.handleId as string;
+            // Prioritize active axis arrows / arcs if clicking directly on them, otherwise joint dot
+            const hit =
+              hits.find((h) => h.object.userData.widgetType !== 'dot') ?? hits[0];
+            const jId = hit.object.userData.jointId as JointGizmoId;
+            const wType = hit.object.userData.widgetType as GizmoWidgetType;
+
+            mannequin.setSelectedJoint(jId);
+            selectJointRef.current(jId);
+
+            draggedJointId = jId;
+            draggedWidget = wType;
             activeMode = 'joint';
             controls.enabled = false;
-            dragStartPos.copy(hit.object.position);
+            setCursorStyle('grabbing');
+
+            dragStartClientX = e.clientX;
+            dragStartClientY = e.clientY;
+            dragStartPos.copy(hit.point);
             dragStartPose = JSON.parse(JSON.stringify(st.pose)) as BodyPose;
+
             const camDir = new THREE.Vector3();
             camera.getWorldDirection(camDir);
-            dragPlane.setFromNormalAndCoplanarPoint(camDir.negate(), hit.object.position);
+            dragPlane.setFromNormalAndCoplanarPoint(camDir.negate(), hit.point);
             canvas.setPointerCapture(e.pointerId);
+            setDragHudText(JOINT_LABELS[jId][st.lang]);
             return;
           }
         }
@@ -274,6 +372,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
             cloth.startGrab(pIdx, hit.point);
             activeMode = 'pull';
             controls.enabled = false;
+            setCursorStyle('grabbing');
             const camDir = new THREE.Vector3();
             camera.getWorldDirection(camDir);
             dragPlane.setFromNormalAndCoplanarPoint(camDir.negate(), hit.point);
@@ -283,69 +382,194 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       };
 
       const onPointerMove = (e: PointerEvent) => {
-        if (activeMode === 'none') return;
+        const st = stateRef.current;
         setPointerFromEvent(e);
         raycaster.setFromCamera(pointerNDC, camera);
-        if (!raycaster.ray.intersectPlane(dragPlane, intersectPt)) return;
+
+        // Hover cursor & joint ring highlight when idle in Joints mode
+        if (activeMode === 'none') {
+          if (st.view.showJoints && st.subject !== 'hands') {
+            const hits = raycaster.intersectObjects(getActivePickMeshes(), false);
+            if (hits.length > 0) {
+              const jId = hits[0].object.userData.jointId as JointGizmoId;
+              mannequin.setHoveredJoint(jId);
+              setCursorStyle('pointer');
+            } else {
+              mannequin.setHoveredJoint(null);
+              setCursorStyle('grab');
+            }
+          } else {
+            mannequin.setHoveredJoint(null);
+            setCursorStyle('grab');
+          }
+          return;
+        }
 
         if (activeMode === 'pull') {
-          cloth.moveGrab(intersectPt);
-        } else if (activeMode === 'joint' && draggedJointId && dragStartPose) {
-          const delta = intersectPt.clone().sub(dragStartPos);
-          const next = JSON.parse(JSON.stringify(dragStartPose)) as BodyPose;
+          if (raycaster.ray.intersectPlane(dragPlane, intersectPt)) {
+            cloth.moveGrab(intersectPt);
+          }
+          return;
+        }
 
+        if (activeMode === 'joint' && draggedJointId && dragStartPose) {
+          const hasPlane = raycaster.ray.intersectPlane(dragPlane, intersectPt);
+          const delta = hasPlane ? intersectPt.clone().sub(dragStartPos) : new THREE.Vector3();
+          const dxPx = e.clientX - dragStartClientX;
+          const dyPx = -(e.clientY - dragStartClientY);
+          const next = JSON.parse(JSON.stringify(dragStartPose)) as BodyPose;
+          let hud = JOINT_LABELS[draggedJointId][st.lang];
+
+          // ---- Shoulder Position (Diamond or Dedicated 3-Axis Arrows!) ----
           if (draggedJointId === 'leftShoulderPos' || draggedJointId === 'rightShoulderPos') {
             const isLeft = draggedJointId === 'leftShoulderPos';
             const arm = isLeft ? next.leftArm : next.rightArm;
-            arm.shoulderPos.elevation = THREE.MathUtils.clamp(
-              Math.round((arm.shoulderPos.elevation + delta.y * 100) * 2) / 2,
-              -5,
-              8,
-            );
-            arm.shoulderPos.width = THREE.MathUtils.clamp(
-              Math.round((arm.shoulderPos.width + (isLeft ? 1 : -1) * delta.x * 100) * 2) / 2,
-              -4,
-              5,
-            );
-            arm.shoulderPos.protraction = THREE.MathUtils.clamp(
-              Math.round((arm.shoulderPos.protraction + delta.z * 100) * 2) / 2,
-              -6,
-              6,
-            );
-          } else if (draggedJointId === 'leftElbow' || draggedJointId === 'rightElbow') {
+            const sideSign = isLeft ? 1 : -1;
+
+            if (draggedWidget === 'axisY') {
+              arm.shoulderPos.elevation = THREE.MathUtils.clamp(
+                Math.round((arm.shoulderPos.elevation + delta.y * 100) * 2) / 2,
+                -5,
+                8,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Elevation: ${arm.shoulderPos.elevation >= 0 ? '+' : ''}${arm.shoulderPos.elevation} cm`;
+            } else if (draggedWidget === 'axisX') {
+              arm.shoulderPos.width = THREE.MathUtils.clamp(
+                Math.round((arm.shoulderPos.width + sideSign * delta.x * 100) * 2) / 2,
+                -4,
+                5,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Width: ${arm.shoulderPos.width >= 0 ? '+' : ''}${arm.shoulderPos.width} cm`;
+            } else if (draggedWidget === 'axisZ') {
+              arm.shoulderPos.protraction = THREE.MathUtils.clamp(
+                Math.round((arm.shoulderPos.protraction + delta.z * 100) * 2) / 2,
+                -6,
+                6,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Protraction: ${arm.shoulderPos.protraction >= 0 ? '+' : ''}${arm.shoulderPos.protraction} cm`;
+            } else {
+              // Free drag on diamond shifts elevation + width + protraction in view plane
+              arm.shoulderPos.elevation = THREE.MathUtils.clamp(
+                Math.round((arm.shoulderPos.elevation + delta.y * 100) * 2) / 2,
+                -5,
+                8,
+              );
+              arm.shoulderPos.width = THREE.MathUtils.clamp(
+                Math.round((arm.shoulderPos.width + sideSign * delta.x * 100) * 2) / 2,
+                -4,
+                5,
+              );
+              arm.shoulderPos.protraction = THREE.MathUtils.clamp(
+                Math.round((arm.shoulderPos.protraction + delta.z * 100) * 2) / 2,
+                -6,
+                6,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Shoulder · Elev ${arm.shoulderPos.elevation}cm · W ${arm.shoulderPos.width}cm · Fwd ${arm.shoulderPos.protraction}cm`;
+            }
+          }
+          // ---- Upper Arm / Elbow ----
+          else if (draggedJointId === 'leftElbow' || draggedJointId === 'rightElbow') {
             const isLeft = draggedJointId === 'leftElbow';
             const arm = isLeft ? next.leftArm : next.rightArm;
-            arm.shoulderRaiseFront = THREE.MathUtils.clamp(
-              Math.round(arm.shoulderRaiseFront + delta.z * 260 + delta.y * 140),
-              -50,
-              175,
-            );
-            arm.shoulderRaiseSide = THREE.MathUtils.clamp(
-              Math.round(arm.shoulderRaiseSide + (isLeft ? 1 : -1) * delta.x * 240 + delta.y * 120),
-              -15,
-              170,
-            );
-          } else if (draggedJointId === 'leftWrist' || draggedJointId === 'rightWrist') {
+            const sideSign = isLeft ? 1 : -1;
+            if (draggedWidget === 'arcBend') {
+              arm.shoulderRaiseFront = THREE.MathUtils.clamp(
+                Math.round(arm.shoulderRaiseFront + dyPx * 0.65),
+                -50,
+                175,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Raise Front: ${arm.shoulderRaiseFront}°`;
+            } else if (draggedWidget === 'arcTwist') {
+              arm.shoulderRaiseSide = THREE.MathUtils.clamp(
+                Math.round(arm.shoulderRaiseSide + sideSign * dxPx * 0.65),
+                -15,
+                170,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Raise Side: ${arm.shoulderRaiseSide}°`;
+            } else {
+              // Direct elbow drag aims upper arm cleanly
+              arm.shoulderRaiseFront = THREE.MathUtils.clamp(
+                Math.round(arm.shoulderRaiseFront + delta.z * 260 + delta.y * 160),
+                -50,
+                175,
+              );
+              arm.shoulderRaiseSide = THREE.MathUtils.clamp(
+                Math.round(arm.shoulderRaiseSide + sideSign * delta.x * 260 + delta.y * 110),
+                -15,
+                170,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Arm · Front ${arm.shoulderRaiseFront}° · Side ${arm.shoulderRaiseSide}°`;
+            }
+          }
+          // ---- Forearm / Wrist ----
+          else if (draggedJointId === 'leftWrist' || draggedJointId === 'rightWrist') {
             const isLeft = draggedJointId === 'leftWrist';
             const arm = isLeft ? next.leftArm : next.rightArm;
-            arm.elbowBend = THREE.MathUtils.clamp(
-              Math.round(arm.elbowBend + delta.y * 280 + delta.z * 160),
-              0,
-              145,
-            );
-          } else if (draggedJointId === 'chest') {
-            next.torso.sideBend = THREE.MathUtils.clamp(
-              Math.round(next.torso.sideBend + delta.x * 140),
-              -35,
-              35,
-            );
-            next.torso.bend = THREE.MathUtils.clamp(
-              Math.round(next.torso.bend + delta.z * 160),
-              -35,
-              60,
-            );
+            const sideSign = isLeft ? 1 : -1;
+            if (draggedWidget === 'arcBend') {
+              arm.elbowBend = THREE.MathUtils.clamp(
+                Math.round(arm.elbowBend + dyPx * 0.7),
+                0,
+                145,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Elbow Bend: ${arm.elbowBend}°`;
+            } else if (draggedWidget === 'arcTwist') {
+              arm.elbowPronation = THREE.MathUtils.clamp(
+                Math.round(arm.elbowPronation + dxPx * 0.7),
+                -80,
+                90,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Pronation: ${arm.elbowPronation}°`;
+            } else {
+              // Direct wrist drag bends elbow + subtly steers shoulder toward cursor!
+              arm.elbowBend = THREE.MathUtils.clamp(
+                Math.round(arm.elbowBend + delta.y * 280 + delta.z * 160),
+                0,
+                145,
+              );
+              arm.shoulderInwardTurn = THREE.MathUtils.clamp(
+                Math.round(arm.shoulderInwardTurn - sideSign * delta.x * 220),
+                -80,
+                80,
+              );
+              hud = `${isLeft ? 'L' : 'R'} Forearm · Bend ${arm.elbowBend}° · Turn ${arm.shoulderInwardTurn}°`;
+            }
+          }
+          // ---- Chest / Torso ----
+          else if (draggedJointId === 'chest') {
+            if (draggedWidget === 'arcBend') {
+              next.torso.bend = THREE.MathUtils.clamp(Math.round(next.torso.bend - dyPx * 0.45), -35, 60);
+              hud = `Chest Bend: ${next.torso.bend}°`;
+            } else if (draggedWidget === 'arcTwist') {
+              next.torso.twist = THREE.MathUtils.clamp(Math.round(next.torso.twist + dxPx * 0.5), -55, 55);
+              hud = `Chest Twist: ${next.torso.twist}°`;
+            } else {
+              next.torso.sideBend = THREE.MathUtils.clamp(Math.round(next.torso.sideBend + delta.x * 160), -35, 35);
+              next.torso.bend = THREE.MathUtils.clamp(Math.round(next.torso.bend + delta.z * 180 - delta.y * 80), -35, 60);
+              hud = `Torso · Bend ${next.torso.bend}° · Side ${next.torso.sideBend}°`;
+            }
+          }
+          // ---- Legs / Knees ----
+          else if (draggedJointId === 'leftKnee' || draggedJointId === 'rightKnee') {
+            const isLeft = draggedJointId === 'leftKnee';
+            const leg = isLeft ? next.leftLeg : next.rightLeg;
+            const sideSign = isLeft ? 1 : -1;
+            if (draggedWidget === 'arcBend') {
+              leg.kneeBend = THREE.MathUtils.clamp(Math.round(leg.kneeBend + dyPx * 0.65), 0, 135);
+              hud = `${isLeft ? 'L' : 'R'} Knee Bend: ${leg.kneeBend}°`;
+            } else if (draggedWidget === 'arcTwist') {
+              leg.hipRaiseSide = THREE.MathUtils.clamp(Math.round(leg.hipRaiseSide + sideSign * dxPx * 0.5), -10, 55);
+              hud = `${isLeft ? 'L' : 'R'} Hip Side: ${leg.hipRaiseSide}°`;
+            } else {
+              leg.hipRaiseFront = THREE.MathUtils.clamp(Math.round(leg.hipRaiseFront + delta.y * 220 + delta.z * 160), -35, 110);
+              leg.hipRaiseSide = THREE.MathUtils.clamp(Math.round(leg.hipRaiseSide + sideSign * delta.x * 180), -10, 55);
+              hud = `${isLeft ? 'L' : 'R'} Leg · Front ${leg.hipRaiseFront}° · Side ${leg.hipRaiseSide}°`;
+            }
           }
 
+          setDragHudText(hud);
+          // Immediate responsive update while dragging directly
+          animatedPoseRef.current = JSON.parse(JSON.stringify(next));
           poseCallbackRef.current(next);
         }
       };
@@ -358,13 +582,15 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         draggedJointId = null;
         dragStartPose = null;
         controls.enabled = true;
+        setCursorStyle('grab');
+        setDragHudText(null);
       };
 
       canvas.addEventListener('pointerdown', onPointerDown);
       canvas.addEventListener('pointermove', onPointerMove);
       window.addEventListener('pointerup', onPointerUp);
 
-      // Animation loop
+      // 60fps simulation & render loop
       let rafId = 0;
       let lastTime = performance.now();
 
@@ -375,7 +601,6 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
 
         const st = stateRef.current;
 
-        // Perspective FOV mapping (8..100 -> 18..76 deg)
         const targetFov = THREE.MathUtils.lerp(18, 76, (st.view.perspective - 8) / 92);
         if (Math.abs(camera.fov - targetFov) > 0.1) {
           camera.fov = targetFov;
@@ -394,7 +619,13 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
           cloth.group.visible = true;
           hands.group.visible = false;
           mannequin.gizmoGroup.visible = st.view.showJoints;
-          mannequin.updatePose(st.pose, st.garmentOptions.cut);
+          mannequin.orientGizmoRingsToCamera(camera);
+
+          // Smooth pose easing so switching Typical Poses drapes cloth gracefully without snagging!
+          const smoothAlpha = activeMode === 'joint' ? 0.65 : Math.min(1, dt * 11);
+          lerpBodyPose(animatedPoseRef.current, st.pose, smoothAlpha);
+
+          mannequin.updatePose(animatedPoseRef.current, st.garmentOptions.cut);
           cloth.step(
             dt,
             mannequin.landmarks,
@@ -407,7 +638,11 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         }
 
         controls.update();
-        pipeline.render(camera, st.shading, st.subject === 'hands' ? undefined : mannequin.gizmoGroup);
+        pipeline.render(
+          camera,
+          st.shading,
+          st.subject === 'hands' ? undefined : mannequin.gizmoGroup,
+        );
       };
 
       rafId = requestAnimationFrame(animate);
@@ -425,6 +660,11 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       };
     }, []);
 
+    // Sync selected joint highlight when changed from sidebar
+    useEffect(() => {
+      engineRef.current?.mannequin.setSelectedJoint(selectedJoint);
+    }, [selectedJoint]);
+
     // Rebuild garment mesh when garmentId or structural options change
     useEffect(() => {
       if (subject !== 'hands') {
@@ -433,7 +673,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [garmentId, clothBuildVersion, subject]);
 
-    // Update fabric color palette & crease roughness without rebuilding mesh
+    // Update fabric palette & crease AO live
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng) return;
@@ -449,17 +689,23 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       eng.cloth.updateRigidMeshes(eng.mannequin.landmarks);
     }, [pose, garmentOptions.cut, subject]);
 
-    // Smooth camera recenter when switching between Hands (one/both) and Garments
+    // Recenter camera smoothly per subject (Hands / Tops / Bottoms / Traditional)
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng) return;
       if (subject === 'hands') {
-        const dist = handState.count === 'both' ? 2.35 : 1.85;
-        eng.camera.position.set(0, 1.16, dist);
-        eng.controls.target.set(0, 1.14, 0);
+        const dist = handState.count === 'both' ? 2.45 : 2.15;
+        eng.camera.position.set(0, 1.18, dist);
+        eng.controls.target.set(0, 1.16, 0);
+      } else if (subject === 'bottoms') {
+        eng.camera.position.set(0.32, 0.72, 2.35);
+        eng.controls.target.set(0, 0.56, 0);
+      } else if (subject === 'tops') {
+        eng.camera.position.set(0.32, 1.28, 2.65);
+        eng.controls.target.set(0, 1.12, 0);
       } else {
-        eng.camera.position.set(0.35, 1.16, 3.35);
-        eng.controls.target.set(0, 0.86, 0);
+        eng.camera.position.set(0.35, 1.16, 3.45);
+        eng.controls.target.set(0, 0.88, 0);
       }
       eng.controls.update();
     }, [subject, handState.count]);
@@ -468,25 +714,44 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       const eng = engineRef.current;
       if (!eng) return;
       const isHands = subject === 'hands';
-      const dist = isHands ? (handState.count === 'both' ? 2.35 : 1.85) : 3.35;
-      const ty = isHands ? 1.14 : 0.86;
+      const dist = isHands
+        ? handState.count === 'both'
+          ? 2.45
+          : 2.15
+        : subject === 'bottoms'
+          ? 2.35
+          : subject === 'tops'
+            ? 2.65
+            : 3.45;
+      const ty = isHands ? 1.16 : subject === 'bottoms' ? 0.56 : subject === 'tops' ? 1.12 : 0.88;
       eng.controls.target.set(0, ty, 0);
 
       switch (preset) {
         case 'front':
         case 'palm':
-          eng.camera.position.set(0, ty + 0.14, dist);
+          eng.camera.position.set(0, ty + 0.12, dist);
           break;
         case 'back':
-          eng.camera.position.set(0, ty + 0.14, -dist);
+          eng.camera.position.set(0, ty + 0.12, -dist);
           break;
         case 'left':
         case 'pinky':
-          eng.camera.position.set(dist, ty + 0.12, 0);
+          eng.camera.position.set(dist, ty + 0.10, 0);
           break;
         case 'right':
         case 'thumb':
-          eng.camera.position.set(-dist, ty + 0.12, 0);
+          eng.camera.position.set(-dist, ty + 0.10, 0);
+          break;
+        case 'top':
+          eng.camera.position.set(0, ty + dist * 0.96, 0.18);
+          break;
+        case 'bottom':
+          // True low-angle / underneath view (straight up for hands, dramatic worm's-eye for garments!)
+          if (isHands) {
+            eng.camera.position.set(0, ty - dist * 0.92, 0.28);
+          } else {
+            eng.camera.position.set(0, ty - dist * 0.62, dist * 0.78);
+          }
           break;
         case 'threeQuarter':
           eng.camera.position.set(dist * 0.62, ty + 0.2, dist * 0.78);
@@ -565,12 +830,10 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       >
         <canvas
           ref={canvasRef}
-          className={`w-full h-full block ${
-            clothTool === 'pull' ? 'cursor-grab active:cursor-grabbing' : 'cursor-grab active:cursor-grabbing'
-          }`}
+          className="w-full h-full block"
+          style={{ cursor: cursorStyle }}
         />
 
-        {/* Hidden file picker for Load Folds */}
         <input
           ref={fileInputRef}
           type="file"
@@ -579,7 +842,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
           onChange={handleLoadFoldsFile}
         />
 
-        {/* Top-Right Vertical Cloth Interaction Toolbar (HandRef Parity!) */}
+        {/* Top-Right Vertical Cloth Interaction Toolbar */}
         {subject !== 'hands' && (
           <div className="absolute top-3.5 right-3.5 flex flex-col gap-1.5 z-10">
             <button
@@ -613,22 +876,37 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
           </div>
         )}
 
-        {/* Contextual Hint Banner when Pull Fabric or Joints Gizmos is Active */}
+        {/* Contextual Hint & Selected Joint Badge */}
         {(clothTool === 'pull' || (view.showJoints && subject !== 'hands')) && (
-          <div className="absolute top-3.5 left-3.5 max-w-xs rounded-xl bg-white/92 backdrop-blur-xs border border-neutral-200/90 px-3 py-2 text-[11.5px] leading-snug text-neutral-700 shadow-xs pointer-events-none z-10">
-            {clothTool === 'pull' ? t(lang, 'pullActiveHint') : t(lang, 'jointsActiveHint')}
+          <div className="absolute top-3.5 left-3.5 max-w-sm rounded-xl bg-white/92 backdrop-blur-xs border border-neutral-200/90 px-3 py-2 text-[11.5px] leading-snug text-neutral-700 shadow-xs pointer-events-none z-10 space-y-1">
+            {view.showJoints && subject !== 'hands' && (
+              <div className="font-semibold text-neutral-950 flex items-center gap-1.5">
+                <span className="inline-block w-2 h-2 rounded-full bg-amber-500" />
+                {JOINT_LABELS[selectedJoint][lang]}
+              </div>
+            )}
+            <div>
+              {clothTool === 'pull' ? t(lang, 'pullActiveHint') : t(lang, 'jointsActiveHint')}
+            </div>
+          </div>
+        )}
+
+        {/* Live Numeric HUD Pill While Dragging Any 3D Joint / Axis / Arc */}
+        {dragHudText && (
+          <div className="absolute top-3.5 left-1/2 -translate-x-1/2 rounded-full bg-neutral-950/92 text-white px-4 py-1.5 text-[12px] font-mono-num font-medium shadow-md z-20 pointer-events-none">
+            {dragHudText}
           </div>
         )}
 
         {/* Transient Toast */}
-        {toastMsg && (
+        {toastMsg && !dragHudText && (
           <div className="absolute top-3.5 left-1/2 -translate-x-1/2 rounded-full bg-neutral-950/90 text-white px-3.5 py-1.5 text-[12px] font-medium shadow-md z-20 pointer-events-none">
             {toastMsg}
           </div>
         )}
 
-        {/* Centered Floating Bottom Pill Bar (Exact HandRef Layout!) */}
-        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10">
+        {/* Centered Floating Bottom Pill Bar (Now Includes Top & Bottom Views!) */}
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 max-w-[96vw]">
           <div className="inline-flex items-center gap-0.5 rounded-full bg-white/95 backdrop-blur-xs border border-neutral-200/90 px-1.5 py-1 shadow-md text-[12px] font-medium text-neutral-700">
             {subject !== 'hands' ? (
               <>
@@ -647,17 +925,19 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
                 {(
                   [
                     ['front', t(lang, 'front')],
-                    ['threeQuarter', '3/4'],
                     ['back', t(lang, 'back')],
                     ['left', t(lang, 'left')],
                     ['right', t(lang, 'right')],
+                    ['top', t(lang, 'top')],
+                    ['bottom', t(lang, 'bottom')],
+                    ['threeQuarter', '3/4'],
                   ] as Array<[CameraPreset, string]>
                 ).map(([preset, label]) => (
                   <button
                     key={preset}
                     type="button"
                     onClick={() => applyCameraPreset(preset)}
-                    className="px-2.5 py-1 rounded-full hover:bg-neutral-100 text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer"
+                    className="px-2.5 py-1 rounded-full hover:bg-neutral-100 text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     {label}
                   </button>
@@ -670,13 +950,15 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
                   ['back', t(lang, 'back')],
                   ['thumb', t(lang, 'thumb')],
                   ['pinky', t(lang, 'pinky')],
+                  ['top', t(lang, 'top')],
+                  ['bottom', t(lang, 'bottom')],
                 ] as Array<[CameraPreset, string]>
               ).map(([preset, label]) => (
                 <button
                   key={preset}
                   type="button"
                   onClick={() => applyCameraPreset(preset)}
-                  className="px-3 py-1 rounded-full hover:bg-neutral-100 text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer"
+                  className="px-2.5 py-1 rounded-full hover:bg-neutral-100 text-neutral-700 hover:text-neutral-950 transition-colors cursor-pointer whitespace-nowrap"
                 >
                   {label}
                 </button>

@@ -31,37 +31,36 @@ export interface VertexAttachment {
 export interface ClothPanelSpec {
   id: string;
   colorSlot: 'primary' | 'secondary' | 'accent' | 'trim';
-  /** Flat positions [x0,y0,z0, ...] */
   positions: number[];
-  /** Flat UV coords [u0,v0, ...] */
   uvs: number[];
-  /** Triangle indices */
   indices: number[];
-  /** Per-vertex inverse mass (0 = pinned) */
   invMasses: number[];
-  /** Structural + shear distance edges [a0, b0, a1, b1, ...] */
   stretchEdges: number[];
-  /** Optional custom rest length multiplier per stretch edge */
   stretchRestScale?: number[];
-  /** Bending edges [a0, b0, a1, b1, ...] */
   bendEdges: number[];
-  /** Dynamic bone attachments */
   attachments: VertexAttachment[];
-  /** Optional per-vertex palette slot overrides (enables seamless multi-color brocade cuffs/trims on one continuous cloth mesh!) */
   vertexColorSlots?: Array<'primary' | 'secondary' | 'accent' | 'trim'>;
-  /** Per-panel stiffness multiplier */
   stiffnessScale?: number;
-  /** Per-panel wind multiplier (higher for silk ribbons, áo dài tà, wide sleeves) */
   windScale?: number;
-  /** Colliders to ignore for this panel (optional) */
   ignoreColliderTags?: string[];
+}
+
+export interface SeamStitchSpec {
+  panelA: string;
+  vertexA: number;
+  panelB: string;
+  vertexB: number;
+  restLen?: number;
 }
 
 export interface BuiltGarment {
   panels: ClothPanelSpec[];
+  stitches?: SeamStitchSpec[];
   extraColliders: (L: RigLandmarks) => BodyCollider[];
-  /** Decorative rigid meshes attached to skeleton frames (buttons, clasps, obi knot, brooches) */
-  rigidMeshes?: (L: RigLandmarks, palette: Record<'primary' | 'secondary' | 'accent' | 'trim', string>) => THREE.Group;
+  rigidMeshes?: (
+    L: RigLandmarks,
+    palette: Record<'primary' | 'secondary' | 'accent' | 'trim', string>,
+  ) => THREE.Group;
 }
 
 interface FrameTransform {
@@ -73,27 +72,37 @@ interface RuntimePanel {
   spec: ClothPanelSpec;
   mesh: THREE.Mesh;
   geometry: THREE.BufferGeometry;
-  material: THREE.MeshStandardMaterial;
+  material: THREE.MeshPhysicalMaterial;
   vertexCount: number;
   pos: Float32Array;
   prevPos: Float32Array;
   invMass: Float32Array;
+  baseRGB: Float32Array;
+  colorArr: Float32Array;
+  lapSum: Float32Array;
+  lapCount: Uint16Array;
   stretchA: Int32Array;
   stretchB: Int32Array;
   stretchRest: Float32Array;
   bendA: Int32Array;
   bendB: Int32Array;
   bendRest: Float32Array;
-  triIndices: Uint32Array;
   attachments: VertexAttachment[];
   stiffnessScale: number;
   windScale: number;
   ignoreTags: Set<string>;
 }
 
+interface RuntimeStitch {
+  pA: number;
+  vA: number;
+  pB: number;
+  vB: number;
+  restLen: number;
+}
+
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
-const _vC = new THREE.Vector3();
 const _tmp1 = new THREE.Vector3();
 const _tmp2 = new THREE.Vector3();
 const _windVec = new THREE.Vector3();
@@ -119,6 +128,7 @@ function computeFrameMap(L: RigLandmarks): Record<BoneFrameId, FrameTransform> {
 export class ClothSolver {
   public readonly group = new THREE.Group();
   private panels: RuntimePanel[] = [];
+  private stitches: RuntimeStitch[] = [];
   private extraCollidersFn: ((L: RigLandmarks) => BodyCollider[]) | null = null;
   private rigidGroup: THREE.Group | null = null;
   private rigidBuilderFn: BuiltGarment['rigidMeshes'] | null = null;
@@ -131,7 +141,6 @@ export class ClothSolver {
 
   private simTime = 0;
 
-  // Interactive Pull Fabric state
   private grabState: {
     panelIndex: number;
     anchorVertex: number;
@@ -151,6 +160,8 @@ export class ClothSolver {
     this.rigidBuilderFn = built.rigidMeshes ?? null;
 
     const frames = computeFrameMap(landmarks);
+    const panelIdToIndex = new Map<string, number>();
+    const tmpCol = new THREE.Color();
 
     for (const spec of built.panels) {
       const vertexCount = spec.positions.length / 3;
@@ -158,18 +169,21 @@ export class ClothSolver {
       const prevPos = new Float32Array(spec.positions);
       const invMass = new Float32Array(spec.invMasses);
 
-      // Snap initial pinned/anchored vertices to exact current skeleton pose
       this.applyAttachmentsToArrays(spec.attachments, frames, pos, prevPos, true);
 
       const sCount = spec.stretchEdges.length / 2;
       const stretchA = new Int32Array(sCount);
       const stretchB = new Int32Array(sCount);
       const stretchRest = new Float32Array(sCount);
+      const lapCount = new Uint16Array(vertexCount);
+
       for (let i = 0; i < sCount; i++) {
         const a = spec.stretchEdges[i * 2];
         const b = spec.stretchEdges[i * 2 + 1];
         stretchA[i] = a;
         stretchB[i] = b;
+        lapCount[a]++;
+        lapCount[b]++;
         const dx = spec.positions[b * 3] - spec.positions[a * 3];
         const dy = spec.positions[b * 3 + 1] - spec.positions[a * 3 + 1];
         const dz = spec.positions[b * 3 + 2] - spec.positions[a * 3 + 2];
@@ -192,35 +206,43 @@ export class ClothSolver {
         bendRest[i] = Math.max(0.003, Math.hypot(dx, dy, dz));
       }
 
+      // Base vertex RGB + live AO-modulated vertex color buffer (for sculptural fold valley depth!)
+      const baseRGB = new Float32Array(vertexCount * 3);
+      const colorArr = new Float32Array(vertexCount * 3);
+      const hasPerVertSlot = Boolean(spec.vertexColorSlots && spec.vertexColorSlots.length === vertexCount);
+      for (let i = 0; i < vertexCount; i++) {
+        const slot = hasPerVertSlot && spec.vertexColorSlots ? spec.vertexColorSlots[i] : spec.colorSlot;
+        tmpCol.set(palette[slot]);
+        baseRGB[i * 3] = tmpCol.r;
+        baseRGB[i * 3 + 1] = tmpCol.g;
+        baseRGB[i * 3 + 2] = tmpCol.b;
+        colorArr[i * 3] = tmpCol.r;
+        colorArr[i * 3 + 1] = tmpCol.g;
+        colorArr[i * 3 + 2] = tmpCol.b;
+      }
+
       const geometry = new THREE.BufferGeometry();
       const posAttr = new THREE.BufferAttribute(pos, 3);
       posAttr.setUsage(THREE.DynamicDrawUsage);
+      const colAttr = new THREE.BufferAttribute(colorArr, 3);
+      colAttr.setUsage(THREE.DynamicDrawUsage);
+
       geometry.setAttribute('position', posAttr);
+      geometry.setAttribute('color', colAttr);
       geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(spec.uvs), 2));
       geometry.setIndex(spec.indices);
-
-      const hasVertexColors = Boolean(spec.vertexColorSlots && spec.vertexColorSlots.length === vertexCount);
-      if (hasVertexColors && spec.vertexColorSlots) {
-        const colArr = new Float32Array(vertexCount * 3);
-        const tmpCol = new THREE.Color();
-        for (let i = 0; i < vertexCount; i++) {
-          tmpCol.set(palette[spec.vertexColorSlots[i]]);
-          colArr[i * 3] = tmpCol.r;
-          colArr[i * 3 + 1] = tmpCol.g;
-          colArr[i * 3 + 2] = tmpCol.b;
-        }
-        geometry.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
-      }
-
       geometry.computeVertexNormals();
 
-      const material = new THREE.MeshStandardMaterial({
-        color: hasVertexColors ? new THREE.Color('#ffffff') : new THREE.Color(palette[spec.colorSlot]),
-        vertexColors: hasVertexColors,
-        roughness: THREE.MathUtils.lerp(0.86, 0.62, creases),
-        metalness: 0.02,
+      // Physical woven fabric material with subtle studio sheen!
+      const material = new THREE.MeshPhysicalMaterial({
+        color: new THREE.Color('#ffffff'),
+        vertexColors: true,
+        roughness: THREE.MathUtils.lerp(0.88, 0.64, creases),
+        metalness: 0.0,
+        sheen: 0.48,
+        sheenRoughness: 0.72,
+        sheenColor: new THREE.Color('#fffdf9'),
         side: THREE.DoubleSide,
-        flatShading: false,
       });
 
       const mesh = new THREE.Mesh(geometry, material);
@@ -230,6 +252,7 @@ export class ClothSolver {
       mesh.userData.isCloth = true;
 
       this.group.add(mesh);
+      panelIdToIndex.set(spec.id, this.panels.length);
 
       this.panels.push({
         spec,
@@ -240,13 +263,16 @@ export class ClothSolver {
         pos,
         prevPos,
         invMass,
+        baseRGB,
+        colorArr,
+        lapSum: new Float32Array(vertexCount * 3),
+        lapCount,
         stretchA,
         stretchB,
         stretchRest,
         bendA,
         bendB,
         bendRest,
-        triIndices: new Uint32Array(spec.indices),
         attachments: spec.attachments,
         stiffnessScale: spec.stiffnessScale ?? 1.0,
         windScale: spec.windScale ?? 1.0,
@@ -254,27 +280,50 @@ export class ClothSolver {
       });
     }
 
+    // Build cross-panel seam stitch constraints
+    this.stitches = [];
+    if (built.stitches) {
+      for (const st of built.stitches) {
+        const pA = panelIdToIndex.get(st.panelA);
+        const pB = panelIdToIndex.get(st.panelB);
+        if (pA !== undefined && pB !== undefined) {
+          this.stitches.push({
+            pA,
+            vA: st.vertexA,
+            pB,
+            vB: st.vertexB,
+            restLen: st.restLen ?? 0.008,
+          });
+        }
+      }
+    }
+
+    this.updateFoldCavityShading(creases);
     this.rebuildRigidMeshes(landmarks);
   }
 
-  public updatePalette(palette: Record<'primary' | 'secondary' | 'accent' | 'trim', string>, creases: number) {
+  public updatePalette(
+    palette: Record<'primary' | 'secondary' | 'accent' | 'trim', string>,
+    creases: number,
+  ) {
     this.currentPalette = { ...palette };
     const tmpCol = new THREE.Color();
     for (const p of this.panels) {
-      if (p.spec.vertexColorSlots && p.spec.vertexColorSlots.length === p.vertexCount) {
-        const colAttr = p.geometry.getAttribute('color') as THREE.BufferAttribute | undefined;
-        if (colAttr) {
-          for (let i = 0; i < p.vertexCount; i++) {
-            tmpCol.set(palette[p.spec.vertexColorSlots[i]]);
-            colAttr.setXYZ(i, tmpCol.r, tmpCol.g, tmpCol.b);
-          }
-          colAttr.needsUpdate = true;
-        }
-      } else {
-        p.material.color.set(palette[p.spec.colorSlot]);
+      const hasPerVertSlot = Boolean(
+        p.spec.vertexColorSlots && p.spec.vertexColorSlots.length === p.vertexCount,
+      );
+      for (let i = 0; i < p.vertexCount; i++) {
+        const slot =
+          hasPerVertSlot && p.spec.vertexColorSlots ? p.spec.vertexColorSlots[i] : p.spec.colorSlot;
+        tmpCol.set(palette[slot]);
+        p.baseRGB[i * 3] = tmpCol.r;
+        p.baseRGB[i * 3 + 1] = tmpCol.g;
+        p.baseRGB[i * 3 + 2] = tmpCol.b;
       }
-      p.material.roughness = THREE.MathUtils.lerp(0.88, 0.58, creases);
+      p.material.roughness = THREE.MathUtils.lerp(0.88, 0.62, creases);
     }
+    this.updateFoldCavityShading(creases);
+
     if (this.rigidGroup) {
       this.rigidGroup.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
@@ -354,6 +403,61 @@ export class ClothSolver {
     }
   }
 
+  /** Computes subtle studio fold-valley ambient occlusion from mesh mean curvature so every crease pops clearly! */
+  private updateFoldCavityShading(creases: number) {
+    const cavityStrength = 10.5 + creases * 14.0;
+    for (let pIdx = 0; pIdx < this.panels.length; pIdx++) {
+      const p = this.panels[pIdx];
+      const n = p.vertexCount;
+      const pos = p.pos;
+      const lap = p.lapSum;
+      const cnt = p.lapCount;
+      const normAttr = p.geometry.getAttribute('normal') as THREE.BufferAttribute;
+      const normArr = normAttr.array as Float32Array;
+      const base = p.baseRGB;
+      const col = p.colorArr;
+
+      lap.fill(0);
+      const sLen = p.stretchA.length;
+      for (let e = 0; e < sLen; e++) {
+        const a = p.stretchA[e];
+        const b = p.stretchB[e];
+        const a3 = a * 3;
+        const b3 = b * 3;
+        lap[a3] += pos[b3];
+        lap[a3 + 1] += pos[b3 + 1];
+        lap[a3 + 2] += pos[b3 + 2];
+        lap[b3] += pos[a3];
+        lap[b3 + 1] += pos[a3 + 1];
+        lap[b3 + 2] += pos[a3 + 2];
+      }
+
+      for (let i = 0; i < n; i++) {
+        const c = cnt[i];
+        const i3 = i * 3;
+        let shade = 1.0;
+        if (c > 0) {
+          const invC = 1 / c;
+          const lx = lap[i3] * invC - pos[i3];
+          const ly = lap[i3 + 1] * invC - pos[i3 + 1];
+          const lz = lap[i3 + 2] * invC - pos[i3 + 2];
+          // Positive dot(laplacian, normal) => concave fold valley (ambient occlusion shadow)
+          const curv = lx * normArr[i3] + ly * normArr[i3 + 1] + lz * normArr[i3 + 2];
+          if (curv > 0) {
+            shade = Math.max(0.74, 1.0 - curv * cavityStrength);
+          } else {
+            shade = Math.min(1.04, 1.0 - curv * cavityStrength * 0.22);
+          }
+        }
+        col[i3] = Math.min(1, base[i3] * shade);
+        col[i3 + 1] = Math.min(1, base[i3 + 1] * shade);
+        col[i3 + 2] = Math.min(1, base[i3 + 2] * shade);
+      }
+
+      (p.geometry.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+    }
+  }
+
   public step(
     dt: number,
     landmarks: RigLandmarks,
@@ -375,7 +479,6 @@ export class ClothSolver {
 
     this.simTime += clampedDt;
 
-    // Wind vector in world space
     _windVec.set(0, 0, 0);
     if (wind.speed > 0.01) {
       const mag = wind.speed * 1.45;
@@ -395,27 +498,25 @@ export class ClothSolver {
       }
     }
 
-    // Map stiffness (-2..2) to XPBD bending compliance
-    // Soft (-2) => high compliance (easy bending); Crisp (+2) => low compliance (stiff pleats/folds)
-    const baseBendCompliance = Math.pow(10, -1.65 - stiffness * 0.65);
-    const stretchCompliance = 0.00018;
+    // Tuned XPBD bending compliance for organic soft cloth folds vs crisp brocade
+    const baseBendCompliance = Math.pow(10, -1.45 - stiffness * 0.65);
+    const stretchCompliance = 0.00014;
     const gravity = -9.6;
-    const damping = THREE.MathUtils.lerp(0.988, 0.972, (stiffness + 2) / 4);
+    const damping = THREE.MathUtils.lerp(0.986, 0.968, (stiffness + 2) / 4);
+    const invSubDt2 = 1 / (subDt * subDt);
+    const alphaStretch = stretchCompliance * invSubDt2;
 
-    for (let pIdx = 0; pIdx < this.panels.length; pIdx++) {
-      const p = this.panels[pIdx];
-      const pos = p.pos;
-      const prev = p.prevPos;
-      const invMass = p.invMass;
-      const n = p.vertexCount;
-      const bendComp = (baseBendCompliance / p.stiffnessScale) * (1.15 - creases * 0.45);
-      const panelWind = wind.speed > 0.01 ? p.windScale : 0;
-
-      for (let s = 0; s < substeps; s++) {
-        // 1. Predict positions (Verlet integration + Gravity + Wind)
-        const invSubDt2 = 1 / (subDt * subDt);
-        const alphaStretch = stretchCompliance * invSubDt2;
+    for (let s = 0; s < substeps; s++) {
+      // 1. Integrate + Attachments + Grab + Internal Constraints per panel
+      for (let pIdx = 0; pIdx < this.panels.length; pIdx++) {
+        const p = this.panels[pIdx];
+        const pos = p.pos;
+        const prev = p.prevPos;
+        const invMass = p.invMass;
+        const n = p.vertexCount;
+        const bendComp = (baseBendCompliance / p.stiffnessScale) * (1.2 - creases * 0.45);
         const alphaBend = bendComp * invSubDt2;
+        const panelWind = wind.speed > 0.01 ? p.windScale : 0;
 
         for (let i = 0; i < n; i++) {
           if (invMass[i] === 0) continue;
@@ -428,10 +529,9 @@ export class ClothSolver {
           let vy = (y - prev[i3 + 1]) * damping;
           let vz = (z - prev[i3 + 2]) * damping;
 
-          // Clamp max velocity per substep for rock-solid numerical stability
           const speedSq = vx * vx + vy * vy + vz * vz;
-          if (speedSq > 0.0025) {
-            const scale = 0.05 / Math.sqrt(speedSq);
+          if (speedSq > 0.0020) {
+            const scale = 0.045 / Math.sqrt(speedSq);
             vx *= scale;
             vy *= scale;
             vz *= scale;
@@ -461,10 +561,8 @@ export class ClothSolver {
           pos[i3 + 2] = z + vz + fz * subDt * subDt;
         }
 
-        // 2. Apply dynamic bone attachments (tracks Shoulder Position & Skeleton live!)
         this.applyAttachmentsToArrays(p.attachments, frames, pos, prev, false);
 
-        // 3. Apply interactive Pull Fabric grab
         const grab = this.grabState;
         if (grab && grab.panelIndex === pIdx) {
           const tPos = grab.target;
@@ -482,7 +580,7 @@ export class ClothSolver {
           }
         }
 
-        // 4. Solve Stretch & Shear Distance Constraints (XPBD)
+        // Stretch & Shear Constraints
         const sLen = p.stretchA.length;
         for (let e = 0; e < sLen; e++) {
           const a = p.stretchA[e];
@@ -517,7 +615,7 @@ export class ClothSolver {
           }
         }
 
-        // 5. Solve Bending Constraints (XPBD)
+        // Bending Constraints
         const bLen = p.bendA.length;
         for (let e = 0; e < bLen; e++) {
           const a = p.bendA[e];
@@ -551,28 +649,66 @@ export class ClothSolver {
             pos[b3 + 2] -= cz * wB;
           }
         }
-
-        // 6. Analytic Body & Structural Colliders + Floor Plane
-        this.resolveCollisions(pos, invMass, n, allColliders, p.ignoreTags);
-
-        // 7. Re-enforce rigid pins so seams never drift off the mannequin
-        this.applyAttachmentsToArrays(p.attachments, frames, pos, prev, false);
       }
 
-      // Sync buffer & recompute smooth normals
+      // 2. Cross-Panel Seam Stitches (connects sleeves <-> bodice <-> skirts seamlessly!)
+      for (let k = 0; k < this.stitches.length; k++) {
+        const st = this.stitches[k];
+        const panelA = this.panels[st.pA];
+        const panelB = this.panels[st.pB];
+        const wA = panelA.invMass[st.vA];
+        const wB = panelB.invMass[st.vB];
+        const wSum = wA + wB;
+        if (wSum === 0) continue;
+
+        const a3 = st.vA * 3;
+        const b3 = st.vB * 3;
+        const dx = panelB.pos[b3] - panelA.pos[a3];
+        const dy = panelB.pos[b3 + 1] - panelA.pos[a3 + 1];
+        const dz = panelB.pos[b3 + 2] - panelA.pos[a3 + 2];
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist <= st.restLen || dist < 1e-6) continue;
+
+        const diff = (dist - st.restLen) / (dist * (wSum + alphaStretch * 2));
+        if (wA > 0) {
+          panelA.pos[a3] += dx * diff * wA;
+          panelA.pos[a3 + 1] += dy * diff * wA;
+          panelA.pos[a3 + 2] += dz * diff * wA;
+        }
+        if (wB > 0) {
+          panelB.pos[b3] -= dx * diff * wB;
+          panelB.pos[b3 + 1] -= dy * diff * wB;
+          panelB.pos[b3 + 2] -= dz * diff * wB;
+        }
+      }
+
+      // 3. Body Colliders with Natural Fabric Friction + Re-enforce Pins
+      for (let pIdx = 0; pIdx < this.panels.length; pIdx++) {
+        const p = this.panels[pIdx];
+        this.resolveCollisions(p.pos, p.prevPos, p.invMass, p.vertexCount, allColliders, p.ignoreTags);
+        this.applyAttachmentsToArrays(p.attachments, frames, p.pos, p.prevPos, false);
+      }
+    }
+
+    // Update GPU buffers, smooth normals, and fold-valley cavity shading
+    for (let pIdx = 0; pIdx < this.panels.length; pIdx++) {
+      const p = this.panels[pIdx];
       (p.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
       p.geometry.computeVertexNormals();
     }
+    this.updateFoldCavityShading(creases);
   }
 
   private resolveCollisions(
     pos: Float32Array,
+    prevPos: Float32Array,
     invMass: Float32Array,
     vertexCount: number,
     colliders: BodyCollider[],
     ignoreTags: Set<string>,
   ) {
     const floorY = 0.008;
+    const friction = 0.28;
 
     for (let i = 0; i < vertexCount; i++) {
       if (invMass[i] === 0) continue;
@@ -580,9 +716,11 @@ export class ClothSolver {
       let px = pos[i3];
       let py = pos[i3 + 1];
       let pz = pos[i3 + 2];
+      let collided = false;
 
       if (py < floorY) {
         py = floorY;
+        collided = true;
       }
 
       for (let c = 0; c < colliders.length; c++) {
@@ -601,6 +739,7 @@ export class ClothSolver {
             px += dx * push;
             py += dy * push;
             pz += dz * push;
+            collided = true;
           }
         } else if (col.type === 'capsule' && col.b) {
           const abx = col.b.x - col.a.x;
@@ -627,9 +766,9 @@ export class ClothSolver {
             px += dx * push;
             py += dy * push;
             pz += dz * push;
+            collided = true;
           }
         } else if (col.type === 'ellipsoid' && col.radii && col.quat && col.invQuat) {
-          // Quick bounding-sphere reject
           const bdx = px - col.a.x;
           const bdy = py - col.a.y;
           const bdz = pz - col.a.z;
@@ -650,8 +789,16 @@ export class ClothSolver {
             px = col.a.x + _tmp2.x;
             py = col.a.y + _tmp2.y;
             pz = col.a.z + _tmp2.z;
+            collided = true;
           }
         }
+      }
+
+      if (collided) {
+        // Tangential fabric-on-skin friction helps folds settle cleanly onto shoulders & elbows!
+        prevPos[i3] += (px - prevPos[i3]) * friction;
+        prevPos[i3 + 1] += (py - prevPos[i3 + 1]) * friction;
+        prevPos[i3 + 2] += (pz - prevPos[i3 + 2]) * friction;
       }
 
       pos[i3] = px;
@@ -744,11 +891,13 @@ export class ClothSolver {
       (p.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
       p.geometry.computeVertexNormals();
     }
+    this.updateFoldCavityShading(0.45);
     return true;
   }
 
   public dispose() {
     this.grabState = null;
+    this.stitches = [];
     for (const p of this.panels) {
       this.group.remove(p.mesh);
       p.geometry.dispose();

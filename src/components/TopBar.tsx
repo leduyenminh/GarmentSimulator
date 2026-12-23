@@ -52,7 +52,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             className="appearance-none h-8 pl-3 pr-8 rounded-lg border border-neutral-200 bg-white text-[13px] font-medium text-neutral-900 hover:border-neutral-300 focus:outline-none focus:border-neutral-900 transition-colors cursor-pointer"
           >
             <option value="traditional">{t(lang, 'subjectTraditional')}</option>
-            <option value="modern">{t(lang, 'subjectModern')}</option>
+            <option value="tops">{t(lang, 'subjectTops')}</option>
+            <option value="bottoms">{t(lang, 'subjectBottoms')}</option>
             <option value="hands">{t(lang, 'subjectHands')}</option>
           </select>
           <ChevronDown className="w-3.5 h-3.5 text-neutral-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />

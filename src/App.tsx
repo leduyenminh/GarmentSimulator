@@ -24,6 +24,7 @@ import { TopBar } from './components/TopBar';
 import { Viewport3D, ViewportHandle } from './components/Viewport3D';
 import { RightSidebar } from './components/RightSidebar';
 import { AboutModal } from './components/AboutModal';
+import { JointGizmoId } from './engine/mannequinRig';
 
 const BASE_GARMENT_OPTIONS: GarmentOptions = {
   cut: 'womens',
@@ -57,6 +58,7 @@ export function App() {
 
   const [activePosePreset, setActivePosePreset] = useState<string>('stand');
   const [pose, setPose] = useState<BodyPose>(() => createDefaultPose());
+  const [selectedJoint, setSelectedJoint] = useState<JointGizmoId>('leftShoulderPos');
 
   const [wind, setWind] = useState<WindSettings>({
     speed: 0,
@@ -103,8 +105,10 @@ export function App() {
     setSubject(next);
     if (next === 'traditional') {
       handleSelectGarment('nhat_binh');
-    } else if (next === 'modern') {
+    } else if (next === 'tops') {
       handleSelectGarment('shirt');
+    } else if (next === 'bottoms') {
+      handleSelectGarment('pleated_skirt');
     }
   };
 
@@ -177,6 +181,8 @@ export function App() {
           garmentOptions={garmentOptions}
           clothBuildVersion={clothBuildVersion}
           pose={pose}
+          selectedJoint={selectedJoint}
+          onSelectJoint={setSelectedJoint}
           onChangePose={handleManualPoseChange}
           wind={wind}
           shading={shading}
@@ -197,6 +203,8 @@ export function App() {
           onRedrape={() => viewportRef.current?.redrape()}
           activePosePreset={activePosePreset}
           pose={pose}
+          selectedJoint={selectedJoint}
+          onSelectJoint={setSelectedJoint}
           onSelectPosePreset={handleSelectPosePreset}
           onChangePose={handleManualPoseChange}
           onResetPose={handleResetPose}

@@ -21,6 +21,7 @@
     "@types/react-dom": "^19.1.4",
     "@types/three": "^0.176.0",
     "@vitejs/plugin-react": "^4.5.0",
+    "@webxr-input-profiles/assets": "^1.0.20",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"

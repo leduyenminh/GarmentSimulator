@@ -4,6 +4,7 @@ import {
   BoneFrameId,
   BuiltGarment,
   ClothPanelSpec,
+  SeamStitchSpec,
   VertexAttachment,
 } from './clothSolver';
 import { GarmentId, GarmentOptions } from '../types/simulator';
@@ -172,8 +173,52 @@ interface TubePanelOptions {
   ignoreColliderTags?: string[];
 }
 
+/** Auto-stitch the first row (top ring / armhole) of panelB to nearest vertices on panelA within maxDist */
+function stitchTopRingToPanel(
+  panelA: ClothPanelSpec,
+  panelB: ClothPanelSpec,
+  topRingCount: number,
+  maxDist = 0.085,
+): SeamStitchSpec[] {
+  const stitches: SeamStitchSpec[] = [];
+  const nA = panelA.positions.length / 3;
+  const maxDistSq = maxDist * maxDist;
+
+  for (let vb = 0; vb < topRingCount; vb++) {
+    const bx = panelB.positions[vb * 3];
+    const by = panelB.positions[vb * 3 + 1];
+    const bz = panelB.positions[vb * 3 + 2];
+
+    let bestVa = -1;
+    let bestD2 = maxDistSq;
+    for (let va = 0; va < nA; va++) {
+      const dx = panelA.positions[va * 3] - bx;
+      const dy = panelA.positions[va * 3 + 1] - by;
+      const dz = panelA.positions[va * 3 + 2] - bz;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestVa = va;
+      }
+    }
+    if (bestVa >= 0) {
+      stitches.push({
+        panelA: panelA.id,
+        vertexA: bestVa,
+        panelB: panelB.id,
+        vertexB: vb,
+        restLen: Math.max(0.008, Math.sqrt(bestD2) * 0.92),
+      });
+    }
+  }
+  return stitches;
+}
+
 function buildTubePanel(L: RigLandmarks, opts: TubePanelOptions): ClothPanelSpec {
-  const { rows, cols, closedU } = opts;
+  // Automatically upgrade resolution for silky-smooth, fine-grained studio cloth folds!
+  const rows = Math.round(opts.rows * 1.35);
+  const cols = Math.round(opts.cols * 1.45);
+  const { closedU } = opts;
   const { indices, stretchEdges, bendEdges, stride } = createGridTopology(rows, cols, closedU);
 
   const positions: number[] = [];
@@ -192,8 +237,14 @@ function buildTubePanel(L: RigLandmarks, opts: TubePanelOptions): ClothPanelSpec
     for (let c = 0; c < stride; c++) {
       const u = closedU ? c / cols : c / cols;
       const theta = closedU ? u * Math.PI * 2 : THREE.MathUtils.lerp(aStart, aEnd, u);
-      const [rx, rz, yOff = 0, zBias = 0] = opts.profile(v, theta);
-      const p = sampleTorsoPoint(L, baseY + yOff, theta, rx, rz, zBias);
+      const [rxRaw, rzRaw, yOff = 0, zBias = 0] = opts.profile(v, theta);
+      // Subtle organic multi-harmonic drape seed so gravity buckles into natural cloth folds (never blocky facets!)
+      const organicSeed =
+        r > 1
+          ? (Math.sin(theta * 7 + v * 4.2) * 0.0022 + Math.cos(theta * 13 - v * 2.8) * 0.0014) *
+            Math.min(1, v * 2.2)
+          : 0;
+      const p = sampleTorsoPoint(L, baseY + yOff, theta, rxRaw + organicSeed, rzRaw + organicSeed, zBias);
 
       const vIdx = r * stride + c;
       positions.push(p.x, p.y, p.z);
@@ -202,9 +253,12 @@ function buildTubePanel(L: RigLandmarks, opts: TubePanelOptions): ClothPanelSpec
         vertexColorSlots.push(opts.colorSlotFn(r, c, v, theta));
       }
 
+      // Scale r/c back to logical range for any attachRule expecting original row/col indices
+      const origR = Math.round((r / rows) * opts.rows);
+      const origC = Math.round((c / Math.max(1, stride - 1)) * opts.cols);
       let att: VertexAttachment | null = null;
       if (opts.attachRule) {
-        att = opts.attachRule(r, c, v, theta, p, vIdx);
+        att = opts.attachRule(r === 0 ? 0 : r === rows ? opts.rows : origR, c === 0 ? 0 : c === stride - 1 ? opts.cols : origC, v, theta, p, vIdx);
       } else if (opts.pinTopRow && r === 0) {
         att = makeShoulderBlendedAttachment(vIdx, p, L, 1.0);
       }
@@ -268,8 +322,8 @@ function buildSleevePanel(L: RigLandmarks, opts: SleeveOptions): ClothPanelSpec 
   const upperQuat = isLeft ? L.leftUpperArmQuat : L.rightUpperArmQuat;
   const forearmQuat = isLeft ? L.leftForearmQuat : L.rightForearmQuat;
 
-  const rows = opts.style === 'hanging_rectangular' || opts.style === 'bell_curved' ? 14 : 12;
-  const cols = opts.style === 'hanging_rectangular' ? 18 : 16;
+  const rows = opts.style === 'hanging_rectangular' || opts.style === 'bell_curved' ? 20 : 18;
+  const cols = opts.style === 'hanging_rectangular' ? 26 : 24;
   const { indices, stretchEdges, bendEdges, stride } = createGridTopology(rows, cols, true);
 
   const positions: number[] = [];
@@ -356,9 +410,11 @@ function buildSleevePanel(L: RigLandmarks, opts: SleeveOptions): ClothPanelSpec 
         .addScaledVector(downAxis, sinP * baseR);
       pt.y -= dropY;
 
-      // Keep shoulder cap tucked nicely onto the shoulder joint
+      // Keep shoulder cap tucked cleanly into the torso armscye seam!
       if (r === 0) {
-        pt.x += -sideSign * 0.015;
+        pt.x += -sideSign * 0.022;
+      } else if (r === 1) {
+        pt.x += -sideSign * 0.010;
       }
 
       const vIdx = r * stride + c;
@@ -379,21 +435,20 @@ function buildSleevePanel(L: RigLandmarks, opts: SleeveOptions): ClothPanelSpec 
           vertexIndex: vIdx,
           frameA: isLeft ? 'leftShoulder' : 'rightShoulder',
           offsetA: off,
-          strength: 0.95,
+          strength: 0.92,
         });
-        invMasses.push(0.25);
-      } else if (sinP < -0.55) {
-        // Top ridge along the arm tracks the upper arm / forearm gently so hanging sleeves drape from the top seam!
+        invMasses.push(0.35);
+      } else if (sinP < -0.58) {
+        // Gentle top-seam support along arm so lower cloth hangs & bunches freely at elbow!
         const off = worldToBoneLocal(pt, framePos, frameQuat);
         attachments.push({
           vertexIndex: vIdx,
           frameA: frame,
           offsetA: off,
-          strength: opts.style === 'fitted' || opts.style === 'puff_gigot' ? 0.42 : 0.55,
+          strength: opts.style === 'fitted' || opts.style === 'puff_gigot' ? 0.32 : 0.48,
         });
         invMasses.push(1.0);
-      } else if (opts.style === 'fitted' || opts.style === 'puffer' || (opts.style === 'puff_gigot' && v > 0.55)) {
-        // Soft radial guidance for fitted sleeves
+      } else if (opts.style === 'puffer' || (opts.style === 'puff_gigot' && v > 0.62)) {
         const off = worldToBoneLocal(pt, framePos, frameQuat);
         attachments.push({
           vertexIndex: vIdx,
@@ -610,38 +665,75 @@ export function buildGarment(
   L: RigLandmarks,
   options: GarmentOptions,
 ): BuiltGarment {
+  let built: BuiltGarment;
   switch (id) {
     case 'nhat_binh':
-      return buildNhatBinh(L, options);
+      built = buildNhatBinh(L, options);
+      break;
     case 'ao_dai':
-      return buildAoDai(L, options);
+      built = buildAoDai(L, options);
+      break;
     case 'yukata':
-      return buildYukata(L, options);
+      built = buildYukata(L, options);
+      break;
     case 'kimono':
-      return buildKimono(L, options);
+      built = buildKimono(L, options);
+      break;
     case 'hanbok':
-      return buildHanbok(L, options);
+      built = buildHanbok(L, options);
+      break;
     case 'hanfu':
-      return buildHanfu(L, options);
+      built = buildHanfu(L, options);
+      break;
     case 'victorian':
-      return buildVictorianDress(L, options);
+      built = buildVictorianDress(L, options);
+      break;
     case 'grecian':
-      return buildGrecianChiton(L, options);
+      built = buildGrecianChiton(L, options);
+      break;
     case 'cloak':
-      return buildShoulderCloak(L, options);
+      built = buildShoulderCloak(L, options);
+      break;
     case 'shirt':
-      return buildModernShirt(L, options);
+      built = buildModernShirt(L, options);
+      break;
     case 'coat':
-      return buildTrenchCoat(L, options);
+      built = buildTrenchCoat(L, options);
+      break;
     case 'down_jacket':
-      return buildDownJacket(L, options);
+      built = buildDownJacket(L, options);
+      break;
     case 'pleated_skirt':
-      return buildPleatedSkirt(L, options);
+      built = buildPleatedSkirt(L, options);
+      break;
     case 'long_skirt':
-      return buildLongSkirt(L, options);
+      built = buildLongSkirt(L, options);
+      break;
     case 'trousers':
-      return buildWideTrousers(L, options);
+      built = buildWideTrousers(L, options);
+      break;
   }
+
+  // Auto-stitch sleeve armholes cleanly onto the main bodice/robe panel so raising arms or shrugging
+  // shoulders pulls diagonal tension folds naturally across the chest and shoulders!
+  const stitches: SeamStitchSpec[] = built.stitches ? [...built.stitches] : [];
+  const bodyPanel = built.panels.find(
+    (p) =>
+      p.id.includes('outer_robe') ||
+      p.id.includes('bodice') ||
+      p.id.includes('body') ||
+      p.id.includes('jeogori') ||
+      p.id.includes('blouse'),
+  );
+  if (bodyPanel) {
+    for (const p of built.panels) {
+      if (p.id.includes('sleeve')) {
+        stitches.push(...stitchTopRingToPanel(bodyPanel, p, 24, 0.095));
+      }
+    }
+  }
+  built.stitches = stitches;
+  return built;
 }
 
 // ============================================================================

@@ -9,7 +9,7 @@ export interface GarmentPalette {
 
 export interface GarmentMetadata {
   id: GarmentId;
-  category: 'traditional' | 'modern';
+  category: 'traditional' | 'tops' | 'bottoms';
   nameEn: string;
   nameVi: string;
   origin: string;
@@ -369,10 +369,10 @@ export const GARMENTS: GarmentMetadata[] = [
     },
   },
 
-  // ===================== MODERN CLOTHING =====================
+  // ===================== MODERN CLOTHING: TOPS =====================
   {
     id: 'shirt',
-    category: 'modern',
+    category: 'tops',
     nameEn: 'Shirt',
     nameVi: 'Áo sơ mi',
     origin: 'Modern Classic',
@@ -404,7 +404,7 @@ export const GARMENTS: GarmentMetadata[] = [
   },
   {
     id: 'coat',
-    category: 'modern',
+    category: 'tops',
     nameEn: 'Trench Coat',
     nameVi: 'Áo khoác Trench',
     origin: 'Modern Outerwear',
@@ -441,7 +441,7 @@ export const GARMENTS: GarmentMetadata[] = [
   },
   {
     id: 'down_jacket',
-    category: 'modern',
+    category: 'tops',
     nameEn: 'Down Jacket',
     nameVi: 'Áo phao',
     origin: 'Modern Winterwear',
@@ -474,7 +474,7 @@ export const GARMENTS: GarmentMetadata[] = [
   },
   {
     id: 'pleated_skirt',
-    category: 'modern',
+    category: 'bottoms',
     nameEn: 'Pleated Skirt',
     nameVi: 'Chân váy xếp ly',
     origin: 'Modern Bottoms',
@@ -502,7 +502,7 @@ export const GARMENTS: GarmentMetadata[] = [
   },
   {
     id: 'long_skirt',
-    category: 'modern',
+    category: 'bottoms',
     nameEn: 'Long Skirt',
     nameVi: 'Váy dài',
     origin: 'Modern Bottoms',
@@ -530,7 +530,7 @@ export const GARMENTS: GarmentMetadata[] = [
   },
   {
     id: 'trousers',
-    category: 'modern',
+    category: 'bottoms',
     nameEn: 'Wide Trousers',
     nameVi: 'Quần ống rộng',
     origin: 'Modern Bottoms',

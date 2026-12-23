@@ -30,8 +30,10 @@ import {
   BG_SWATCHES,
   BODY_POSE_PRESETS,
   LIGHTING_PRESETS,
+  PoseCategory,
   SKIN_SWATCHES,
 } from '../data/poses';
+import { JointGizmoId } from '../engine/mannequinRig';
 import { t } from '../i18n/translations';
 import { LightBoxWidget } from './LightBoxWidget';
 import { ShoulderControlCard, SliderRow } from './ShoulderControlCard';
@@ -47,6 +49,8 @@ interface RightSidebarProps {
   onRedrape: () => void;
   activePosePreset: string;
   pose: BodyPose;
+  selectedJoint: JointGizmoId;
+  onSelectJoint: (id: JointGizmoId) => void;
   onSelectPosePreset: (presetId: string) => void;
   onChangePose: (next: BodyPose) => void;
   onResetPose: () => void;
@@ -72,6 +76,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   onRedrape,
   activePosePreset,
   pose,
+  selectedJoint,
+  onSelectJoint,
   onSelectPosePreset,
   onChangePose,
   onResetPose,
@@ -87,8 +93,13 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   onChangeHandState,
 }) => {
   const [intensityOpen, setIntensityOpen] = useState(false);
+  const [poseCat, setPoseCat] = useState<PoseCategory>('all');
 
   const visibleGarments = GARMENTS.filter((g) => g.category === subject);
+  const visiblePoses =
+    poseCat === 'all'
+      ? BODY_POSE_PRESETS
+      : BODY_POSE_PRESETS.filter((p) => p.category === poseCat);
   const currentMeta = getGarmentById(garmentId);
 
   const applyLightingPreset = (preset: LightingPreset) => {
@@ -413,17 +424,48 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
             <hr className="border-neutral-200" />
 
-            {/* ===================== POSE PRESETS SECTION ===================== */}
+            {/* ===================== TYPICAL POSES QUICK SETUP ===================== */}
             <section className="space-y-2.5">
-              <div className="flex items-center gap-2">
-                <User className="w-4 h-4 text-neutral-700" />
-                <h2 className="text-[13px] font-semibold text-neutral-900">
-                  {t(lang, 'poseSection')}
-                </h2>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <User className="w-4 h-4 text-neutral-700" />
+                  <h2 className="text-[13px] font-semibold text-neutral-900">
+                    {t(lang, 'poseSection')}
+                  </h2>
+                </div>
+                <span className="text-[11px] text-neutral-400">
+                  {visiblePoses.length} {lang === 'vi' ? 'mẫu' : 'presets'}
+                </span>
+              </div>
+
+              {/* Quick Pose Category Pills */}
+              <div className="grid grid-cols-5 gap-1 rounded-lg bg-neutral-100 p-0.5 text-[10.5px] font-medium">
+                {(
+                  [
+                    ['all', lang === 'vi' ? 'Tất cả' : 'All'],
+                    ['standing', lang === 'vi' ? 'Đứng' : 'Stand'],
+                    ['expressive', lang === 'vi' ? 'Biểu cảm' : 'Express'],
+                    ['action', lang === 'vi' ? 'Động' : 'Action'],
+                    ['seated', lang === 'vi' ? 'Ngồi' : 'Sit'],
+                  ] as Array<[PoseCategory, string]>
+                ).map(([cat, label]) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setPoseCat(cat)}
+                    className={`py-1 rounded-md transition-colors cursor-pointer ${
+                      poseCat === cat
+                        ? 'bg-white text-neutral-950 shadow-2xs'
+                        : 'text-neutral-500 hover:text-neutral-900'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
 
               <div className="grid grid-cols-3 gap-1.5">
-                {BODY_POSE_PRESETS.map((p) => {
+                {visiblePoses.map((p) => {
                   const active = activePosePreset === p.id;
                   return (
                     <button
@@ -449,6 +491,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
             <ShoulderControlCard
               lang={lang}
               pose={pose}
+              selectedJoint={selectedJoint}
+              onSelectJoint={onSelectJoint}
               onChangePose={onChangePose}
               onResetPose={onResetPose}
             />

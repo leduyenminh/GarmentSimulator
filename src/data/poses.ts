@@ -1,7 +1,10 @@
 import { BodyPose, HandJoints, LightingPreset } from '../types/simulator';
 
+export type PoseCategory = 'all' | 'standing' | 'expressive' | 'action' | 'seated';
+
 export interface BodyPosePreset {
   id: string;
+  category: Exclude<PoseCategory, 'all'>;
   nameEn: string;
   nameVi: string;
   pose: BodyPose;
@@ -47,12 +50,126 @@ export function createDefaultPose(): BodyPose {
 export const BODY_POSE_PRESETS: BodyPosePreset[] = [
   {
     id: 'stand',
+    category: 'standing',
     nameEn: 'Stand',
     nameVi: 'Đứng thẳng',
     pose: createDefaultPose(),
   },
   {
+    id: 'contrapposto',
+    category: 'standing',
+    nameEn: 'Contrapposto',
+    nameVi: 'Tạo dáng S',
+    pose: {
+      torso: { bend: -2, sideBend: -7, twist: 8 },
+      pelvis: { bend: 0, sideBend: 9, heightOffset: 0 },
+      leftArm: {
+        shoulderPos: { elevation: 2.0, protraction: 0, width: 0 },
+        shoulderRaiseFront: 8,
+        shoulderRaiseSide: 14,
+        shoulderInwardTurn: 6,
+        elbowBend: 24,
+        elbowPronation: 15,
+      },
+      rightArm: {
+        shoulderPos: { elevation: -2.5, protraction: -1.0, width: 0 },
+        shoulderRaiseFront: -4,
+        shoulderRaiseSide: 20,
+        shoulderInwardTurn: 18,
+        elbowBend: 48,
+        elbowPronation: 24,
+      },
+      leftLeg: { hipRaiseFront: 10, hipRaiseSide: 2, hipInwardTurn: 8, kneeBend: 18, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: -2, hipRaiseSide: 6, hipInwardTurn: 0, kneeBend: 2, ankleTilt: 0 },
+    },
+  },
+  {
+    id: 'hips',
+    category: 'standing',
+    nameEn: 'Hands on Hips',
+    nameVi: 'Chống hông',
+    pose: {
+      torso: { bend: -4, sideBend: 0, twist: 0 },
+      pelvis: { bend: 0, sideBend: 0, heightOffset: 0 },
+      leftArm: {
+        shoulderPos: { elevation: 1.5, protraction: -1.5, width: 1.5 },
+        shoulderRaiseFront: -8,
+        shoulderRaiseSide: 46,
+        shoulderInwardTurn: 38,
+        elbowBend: 92,
+        elbowPronation: 40,
+      },
+      rightArm: {
+        shoulderPos: { elevation: 1.5, protraction: -1.5, width: 1.5 },
+        shoulderRaiseFront: -8,
+        shoulderRaiseSide: 46,
+        shoulderInwardTurn: 38,
+        elbowBend: 92,
+        elbowPronation: 40,
+      },
+      leftLeg: { hipRaiseFront: 0, hipRaiseSide: 6, hipInwardTurn: 2, kneeBend: 4, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: 0, hipRaiseSide: 6, hipInwardTurn: 2, kneeBend: 4, ankleTilt: 0 },
+    },
+  },
+  {
+    id: 'arms_crossed',
+    category: 'standing',
+    nameEn: 'Arms Crossed',
+    nameVi: 'Khoanh tay',
+    pose: {
+      torso: { bend: 2, sideBend: 0, twist: -6 },
+      pelvis: { bend: 0, sideBend: 2, heightOffset: 0 },
+      leftArm: {
+        shoulderPos: { elevation: 1.0, protraction: 4.0, width: 0.5 },
+        shoulderRaiseFront: 46,
+        shoulderRaiseSide: 18,
+        shoulderInwardTurn: 36,
+        elbowBend: 88,
+        elbowPronation: 28,
+      },
+      rightArm: {
+        shoulderPos: { elevation: 0.5, protraction: 4.0, width: 0.5 },
+        shoulderRaiseFront: 42,
+        shoulderRaiseSide: 20,
+        shoulderInwardTurn: 40,
+        elbowBend: 94,
+        elbowPronation: 28,
+      },
+      leftLeg: { hipRaiseFront: 2, hipRaiseSide: 5, hipInwardTurn: 2, kneeBend: 4, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: -2, hipRaiseSide: 5, hipInwardTurn: 2, kneeBend: 2, ankleTilt: 0 },
+    },
+  },
+  {
+    id: 'holding',
+    category: 'expressive',
+    nameEn: 'Holding',
+    nameVi: 'Cầm / Bưng đồ',
+    pose: {
+      torso: { bend: 4, sideBend: 0, twist: 0 },
+      pelvis: { bend: 0, sideBend: 0, heightOffset: 0 },
+      leftArm: {
+        shoulderPos: { elevation: 0.5, protraction: 2.5, width: 0 },
+        shoulderRaiseFront: 36,
+        shoulderRaiseSide: 8,
+        shoulderInwardTurn: 24,
+        elbowBend: 88,
+        elbowPronation: -18,
+      },
+      rightArm: {
+        shoulderPos: { elevation: 0.5, protraction: 2.5, width: 0 },
+        shoulderRaiseFront: 36,
+        shoulderRaiseSide: 8,
+        shoulderInwardTurn: 24,
+        elbowBend: 88,
+        elbowPronation: -18,
+      },
+      leftLeg: { hipRaiseFront: 2, hipRaiseSide: 4, hipInwardTurn: 3, kneeBend: 6, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: 0, hipRaiseSide: 4, hipInwardTurn: 3, kneeBend: 4, ankleTilt: 0 },
+    },
+  },
+  {
     id: 'shrug',
+    category: 'expressive',
     nameEn: 'Shrug',
     nameVi: 'Nhún vai',
     pose: {
@@ -80,6 +197,7 @@ export const BODY_POSE_PRESETS: BodyPosePreset[] = [
   },
   {
     id: 'shoulder_tilt',
+    category: 'expressive',
     nameEn: 'One-Shoulder',
     nameVi: 'Nghiêng vai',
     pose: {
@@ -107,6 +225,7 @@ export const BODY_POSE_PRESETS: BodyPosePreset[] = [
   },
   {
     id: 'graceful',
+    category: 'expressive',
     nameEn: 'Graceful',
     nameVi: 'Khoan thai',
     pose: {
@@ -133,34 +252,36 @@ export const BODY_POSE_PRESETS: BodyPosePreset[] = [
     },
   },
   {
-    id: 'hips',
-    nameEn: 'Hands on Hips',
-    nameVi: 'Chống hông',
+    id: 'bow',
+    category: 'expressive',
+    nameEn: 'Bow / Modest',
+    nameVi: 'Cúi chào',
     pose: {
-      torso: { bend: -4, sideBend: 0, twist: 0 },
-      pelvis: { bend: 0, sideBend: 0, heightOffset: 0 },
+      torso: { bend: 24, sideBend: 0, twist: 0 },
+      pelvis: { bend: 8, sideBend: 0, heightOffset: -1 },
       leftArm: {
-        shoulderPos: { elevation: 1.5, protraction: -1.5, width: 1.5 },
-        shoulderRaiseFront: -8,
-        shoulderRaiseSide: 46,
-        shoulderInwardTurn: 38,
-        elbowBend: 92,
-        elbowPronation: 40,
+        shoulderPos: { elevation: -1.0, protraction: 3.5, width: -1.0 },
+        shoulderRaiseFront: 26,
+        shoulderRaiseSide: 6,
+        shoulderInwardTurn: 32,
+        elbowBend: 52,
+        elbowPronation: 25,
       },
       rightArm: {
-        shoulderPos: { elevation: 1.5, protraction: -1.5, width: 1.5 },
-        shoulderRaiseFront: -8,
-        shoulderRaiseSide: 46,
-        shoulderInwardTurn: 38,
-        elbowBend: 92,
-        elbowPronation: 40,
+        shoulderPos: { elevation: -1.0, protraction: 3.5, width: -1.0 },
+        shoulderRaiseFront: 26,
+        shoulderRaiseSide: 6,
+        shoulderInwardTurn: 32,
+        elbowBend: 52,
+        elbowPronation: 25,
       },
-      leftLeg: { hipRaiseFront: 0, hipRaiseSide: 6, hipInwardTurn: 2, kneeBend: 4, ankleTilt: 0 },
-      rightLeg: { hipRaiseFront: 0, hipRaiseSide: 6, hipInwardTurn: 2, kneeBend: 4, ankleTilt: 0 },
+      leftLeg: { hipRaiseFront: 2, hipRaiseSide: 2, hipInwardTurn: 4, kneeBend: 6, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: 2, hipRaiseSide: 2, hipInwardTurn: 4, kneeBend: 6, ankleTilt: 0 },
     },
   },
   {
     id: 'sleeve_dance',
+    category: 'action',
     nameEn: 'Sleeve Sweep',
     nameVi: 'Múa tay áo',
     pose: {
@@ -188,6 +309,7 @@ export const BODY_POSE_PRESETS: BodyPosePreset[] = [
   },
   {
     id: 'reach',
+    category: 'action',
     nameEn: 'Reach',
     nameVi: 'Vươn tay',
     pose: {
@@ -215,6 +337,7 @@ export const BODY_POSE_PRESETS: BodyPosePreset[] = [
   },
   {
     id: 'arm_up',
+    category: 'action',
     nameEn: 'Arm Up',
     nameVi: 'Giơ tay cao',
     pose: {
@@ -241,9 +364,66 @@ export const BODY_POSE_PRESETS: BodyPosePreset[] = [
     },
   },
   {
+    id: 'twist',
+    category: 'action',
+    nameEn: 'Twist / Look Back',
+    nameVi: 'Xoay ngoái lại',
+    pose: {
+      torso: { bend: -3, sideBend: 4, twist: 44 },
+      pelvis: { bend: 0, sideBend: -3, heightOffset: 0 },
+      leftArm: {
+        shoulderPos: { elevation: 1.0, protraction: -2.5, width: 0.5 },
+        shoulderRaiseFront: -12,
+        shoulderRaiseSide: 22,
+        shoulderInwardTurn: -12,
+        elbowBend: 28,
+        elbowPronation: 10,
+      },
+      rightArm: {
+        shoulderPos: { elevation: 1.5, protraction: 3.0, width: 0 },
+        shoulderRaiseFront: 32,
+        shoulderRaiseSide: 14,
+        shoulderInwardTurn: 28,
+        elbowBend: 46,
+        elbowPronation: 20,
+      },
+      leftLeg: { hipRaiseFront: 8, hipRaiseSide: 4, hipInwardTurn: 6, kneeBend: 10, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: -8, hipRaiseSide: 5, hipInwardTurn: 2, kneeBend: 6, ankleTilt: 0 },
+    },
+  },
+  {
+    id: 'walk',
+    category: 'action',
+    nameEn: 'Walk Stride',
+    nameVi: 'Bước đi',
+    pose: {
+      torso: { bend: 5, sideBend: -2, twist: -14 },
+      pelvis: { bend: 0, sideBend: 2, heightOffset: -1.5 },
+      leftArm: {
+        shoulderPos: { elevation: 0, protraction: 2.5, width: 0 },
+        shoulderRaiseFront: 28,
+        shoulderRaiseSide: 10,
+        shoulderInwardTurn: 12,
+        elbowBend: 34,
+        elbowPronation: 16,
+      },
+      rightArm: {
+        shoulderPos: { elevation: 0, protraction: -2.0, width: 0 },
+        shoulderRaiseFront: -22,
+        shoulderRaiseSide: 12,
+        shoulderInwardTurn: -8,
+        elbowBend: 18,
+        elbowPronation: 10,
+      },
+      leftLeg: { hipRaiseFront: -22, hipRaiseSide: 3, hipInwardTurn: 2, kneeBend: 26, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: 28, hipRaiseSide: 3, hipInwardTurn: 2, kneeBend: 12, ankleTilt: 0 },
+    },
+  },
+  {
     id: 'heroic',
+    category: 'standing',
     nameEn: 'Broad & Proud',
-    nameVi: 'Vươn vai uy nghiêm',
+    nameVi: 'Uy nghiêm',
     pose: {
       torso: { bend: -8, sideBend: 0, twist: 0 },
       pelvis: { bend: 0, sideBend: 0, heightOffset: 0 },
@@ -265,6 +445,62 @@ export const BODY_POSE_PRESETS: BodyPosePreset[] = [
       },
       leftLeg: { hipRaiseFront: 0, hipRaiseSide: 8, hipInwardTurn: 0, kneeBend: 4, ankleTilt: 0 },
       rightLeg: { hipRaiseFront: 0, hipRaiseSide: 8, hipInwardTurn: 0, kneeBend: 4, ankleTilt: 0 },
+    },
+  },
+  {
+    id: 'side_sit',
+    category: 'seated',
+    nameEn: 'Seated / Side',
+    nameVi: 'Ngồi nghiêng',
+    pose: {
+      torso: { bend: 6, sideBend: 6, twist: -10 },
+      pelvis: { bend: -8, sideBend: -4, heightOffset: -26 },
+      leftArm: {
+        shoulderPos: { elevation: 1.0, protraction: 1.5, width: 0 },
+        shoulderRaiseFront: 22,
+        shoulderRaiseSide: 16,
+        shoulderInwardTurn: 20,
+        elbowBend: 58,
+        elbowPronation: 18,
+      },
+      rightArm: {
+        shoulderPos: { elevation: -1.0, protraction: 1.0, width: 0 },
+        shoulderRaiseFront: 14,
+        shoulderRaiseSide: 28,
+        shoulderInwardTurn: 8,
+        elbowBend: 24,
+        elbowPronation: 12,
+      },
+      leftLeg: { hipRaiseFront: 78, hipRaiseSide: 16, hipInwardTurn: -14, kneeBend: 96, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: 64, hipRaiseSide: 24, hipInwardTurn: 22, kneeBend: 102, ankleTilt: 0 },
+    },
+  },
+  {
+    id: 'squat',
+    category: 'seated',
+    nameEn: 'Squat',
+    nameVi: 'Ngồi xổm',
+    pose: {
+      torso: { bend: 20, sideBend: 0, twist: 0 },
+      pelvis: { bend: -14, sideBend: 0, heightOffset: -30 },
+      leftArm: {
+        shoulderPos: { elevation: 1.0, protraction: 3.0, width: 0 },
+        shoulderRaiseFront: 42,
+        shoulderRaiseSide: 14,
+        shoulderInwardTurn: 18,
+        elbowBend: 64,
+        elbowPronation: 20,
+      },
+      rightArm: {
+        shoulderPos: { elevation: 1.0, protraction: 3.0, width: 0 },
+        shoulderRaiseFront: 42,
+        shoulderRaiseSide: 14,
+        shoulderInwardTurn: 18,
+        elbowBend: 64,
+        elbowPronation: 20,
+      },
+      leftLeg: { hipRaiseFront: 92, hipRaiseSide: 22, hipInwardTurn: -8, kneeBend: 118, ankleTilt: 0 },
+      rightLeg: { hipRaiseFront: 92, hipRaiseSide: 22, hipInwardTurn: -8, kneeBend: 118, ankleTilt: 0 },
     },
   },
 ];

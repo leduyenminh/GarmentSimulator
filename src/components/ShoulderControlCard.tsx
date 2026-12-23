@@ -1,11 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { ArmPose, BodyPose, Language, ShoulderPosition } from '../types/simulator';
+import { JointGizmoId } from '../engine/mannequinRig';
 import { t } from '../i18n/translations';
 
 interface ShoulderControlCardProps {
   lang: Language;
   pose: BodyPose;
+  selectedJoint: JointGizmoId;
+  onSelectJoint: (id: JointGizmoId) => void;
   onChangePose: (next: BodyPose) => void;
   onResetPose: () => void;
 }
@@ -15,12 +18,63 @@ type JointTab = 'shoulderPos' | 'armRot' | 'torso' | 'legs';
 export const ShoulderControlCard: React.FC<ShoulderControlCardProps> = ({
   lang,
   pose,
+  selectedJoint,
+  onSelectJoint,
   onChangePose,
   onResetPose,
 }) => {
   const [activeSide, setActiveSide] = useState<'left' | 'right'>('left');
   const [mirrorLR, setMirrorLR] = useState(true);
   const [tab, setTab] = useState<JointTab>('shoulderPos');
+
+  // Sync sidebar tab & active side when user clicks a 3D joint dot in the viewport!
+  useEffect(() => {
+    if (selectedJoint === 'leftShoulderPos') {
+      setTab('shoulderPos');
+      setActiveSide('left');
+    } else if (selectedJoint === 'rightShoulderPos') {
+      setTab('shoulderPos');
+      setActiveSide('right');
+    } else if (selectedJoint === 'leftElbow' || selectedJoint === 'leftWrist') {
+      setTab('armRot');
+      setActiveSide('left');
+    } else if (selectedJoint === 'rightElbow' || selectedJoint === 'rightWrist') {
+      setTab('armRot');
+      setActiveSide('right');
+    } else if (selectedJoint === 'chest') {
+      setTab('torso');
+    } else if (selectedJoint === 'leftKnee') {
+      setTab('legs');
+      setActiveSide('left');
+    } else if (selectedJoint === 'rightKnee') {
+      setTab('legs');
+      setActiveSide('right');
+    }
+  }, [selectedJoint]);
+
+  const handleTabChange = (nextTab: JointTab) => {
+    setTab(nextTab);
+    if (nextTab === 'shoulderPos') {
+      onSelectJoint(activeSide === 'left' ? 'leftShoulderPos' : 'rightShoulderPos');
+    } else if (nextTab === 'armRot') {
+      onSelectJoint(activeSide === 'left' ? 'leftElbow' : 'rightElbow');
+    } else if (nextTab === 'torso') {
+      onSelectJoint('chest');
+    } else if (nextTab === 'legs') {
+      onSelectJoint(activeSide === 'left' ? 'leftKnee' : 'rightKnee');
+    }
+  };
+
+  const handleSideChange = (side: 'left' | 'right') => {
+    setActiveSide(side);
+    if (tab === 'shoulderPos') {
+      onSelectJoint(side === 'left' ? 'leftShoulderPos' : 'rightShoulderPos');
+    } else if (tab === 'armRot') {
+      onSelectJoint(side === 'left' ? 'leftElbow' : 'rightElbow');
+    } else if (tab === 'legs') {
+      onSelectJoint(side === 'left' ? 'leftKnee' : 'rightKnee');
+    }
+  };
 
   const activeArm: ArmPose = activeSide === 'left' ? pose.leftArm : pose.rightArm;
 
@@ -157,7 +211,7 @@ export const ShoulderControlCard: React.FC<ShoulderControlCardProps> = ({
           <button
             key={id}
             type="button"
-            onClick={() => setTab(id)}
+            onClick={() => handleTabChange(id)}
             className={`py-1 rounded-md transition-colors cursor-pointer ${
               tab === id ? 'bg-neutral-950 text-white shadow-2xs' : 'text-neutral-600 hover:text-neutral-950'
             }`}
@@ -173,7 +227,7 @@ export const ShoulderControlCard: React.FC<ShoulderControlCardProps> = ({
           <div className="inline-flex rounded-md border border-neutral-200 p-0.5 bg-neutral-50 text-[11px] font-medium">
             <button
               type="button"
-              onClick={() => setActiveSide('left')}
+              onClick={() => handleSideChange('left')}
               className={`px-2.5 py-0.5 rounded transition-colors cursor-pointer ${
                 activeSide === 'left' ? 'bg-white text-neutral-950 shadow-2xs' : 'text-neutral-500'
               }`}
@@ -182,7 +236,7 @@ export const ShoulderControlCard: React.FC<ShoulderControlCardProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setActiveSide('right')}
+              onClick={() => handleSideChange('right')}
               className={`px-2.5 py-0.5 rounded transition-colors cursor-pointer ${
                 activeSide === 'right' ? 'bg-white text-neutral-950 shadow-2xs' : 'text-neutral-500'
               }`}
