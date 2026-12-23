@@ -1,111 +1,65 @@
 import * as THREE from 'three';
 import { BodyCollider, RigLandmarks } from './mannequinRig';
 import {
+  BONE_FRAME_INDEX,
   BoneFrameId,
+  BoneTransportSpec,
   BuiltGarment,
   ClothPanelSpec,
   SeamStitchSpec,
   VertexAttachment,
 } from './clothSolver';
 import { FabricWeaveType, PatternKey } from './fabricMaterials';
+import {
+  sampleArmRadius,
+  sampleLegRadius,
+  sampleShoulderRidgeY,
+  sampleTrunkSurface,
+} from './humanBodyMesh';
 import { GarmentId, GarmentOptions } from '../types/simulator';
 
 // ============================================================================
-// Helper: Build structured grid panel with stretch, shear & 2-hop bend edges
+// Core Topology & Pose-Mapping Helpers
 // ============================================================================
-
-interface GridBuilderResult {
-  positions: number[];
-  uvs: number[];
-  indices: number[];
-  invMasses: number[];
-  stretchEdges: number[];
-  bendEdges: number[];
-  attachments: VertexAttachment[];
-  rows: number;
-  cols: number;
-  closedU: boolean;
-}
 
 function createGridTopology(rows: number, cols: number, closedU: boolean) {
   const indices: number[] = [];
   const stretchEdges: number[] = [];
-  const bendEdges: number[] = [];
+  const shearEdges: number[] = [];
   const stride = closedU ? cols : cols + 1;
 
   const idx = (r: number, c: number) => r * stride + (closedU ? ((c % cols) + cols) % cols : c);
 
   for (let r = 0; r < rows; r++) {
-    const maxC = closedU ? cols : cols;
-    for (let c = 0; c < maxC; c++) {
+    for (let c = 0; c < cols; c++) {
       const a = idx(r, c);
       const b = idx(r, c + 1);
       const d = idx(r + 1, c);
       const e = idx(r + 1, c + 1);
 
+      // Consistent outward CCW winding for panels going top->bottom (r increases as y decreases)
+      // and left->right along u (theta increasing from -X -> +Z -> +X on front, or +X -> -Z -> -X on back)
       indices.push(a, d, b);
       indices.push(b, d, e);
 
-      // Horizontal & vertical structural edges
+      // Structural warp & weft (inextensible)
       stretchEdges.push(a, b);
       stretchEdges.push(a, d);
-      // Shear diagonals
-      stretchEdges.push(a, e);
-      stretchEdges.push(b, d);
+      // 45-degree bias shear (anisotropic woven compliance for natural 3D body wrapping!)
+      shearEdges.push(a, e);
+      shearEdges.push(b, d);
     }
     if (!closedU) {
-      // Right boundary vertical edge
       stretchEdges.push(idx(r, cols), idx(r + 1, cols));
     }
   }
-  // Bottom horizontal edges
-  for (let c = 0; c < (closedU ? cols : cols); c++) {
+  for (let c = 0; c < cols; c++) {
     stretchEdges.push(idx(rows, c), idx(rows, c + 1));
   }
 
-  // 2-hop bending edges
-  for (let r = 0; r <= rows; r++) {
-    for (let c = 0; c < stride; c++) {
-      // Horizontal 2-hop
-      if (closedU || c + 2 < stride) {
-        bendEdges.push(idx(r, c), idx(r, c + 2));
-      }
-      // Vertical 2-hop
-      if (r + 2 <= rows) {
-        bendEdges.push(idx(r, c), idx(r + 2, c));
-      }
-    }
-  }
-
-  return { indices, stretchEdges, bendEdges, stride };
+  return { indices, stretchEdges, shearEdges, stride };
 }
 
-/** Compute torso-relative world point at a given height y and angle theta (0 = front +Z, +PI/2 = left +X) */
-function sampleTorsoPoint(
-  L: RigLandmarks,
-  y: number,
-  theta: number,
-  rx: number,
-  rz: number,
-  zBias = 0,
-): THREE.Vector3 {
-  const sinT = Math.sin(theta);
-  const cosT = Math.cos(theta);
-  // Interpolate center X/Z smoothly between pelvis (0.89), waist (1.04), chest (1.26), neck (1.40)
-  let cx = 0;
-  let cz = 0;
-  if (y >= L.waist.y) {
-    const t = THREE.MathUtils.clamp((y - L.waist.y) / Math.max(0.05, L.neckBase.y - L.waist.y), 0, 1);
-    cx = THREE.MathUtils.lerp(L.waist.x, L.neckBase.x, t);
-    cz = THREE.MathUtils.lerp(L.waist.z, L.neckBase.z, t);
-  } else {
-    cx = L.pelvis.x;
-    cz = L.pelvis.z;
-  }
-  return new THREE.Vector3(cx + rx * sinT, y, cz + rz * cosT + zBias);
-}
-
-/** Compute local offset of a world point relative to a bone frame */
 function worldToBoneLocal(
   worldPos: THREE.Vector3,
   framePos: THREE.Vector3,
@@ -115,38 +69,1458 @@ function worldToBoneLocal(
   return [v.x, v.y, v.z];
 }
 
-/** Attach a vertex on the upper shoulder/collar region so it dynamically tracks Neck + Left/Right Shoulder Position! */
+/**
+ * Map a neutral bind-pose anatomical torso coordinate (bx, by, bz) smoothly into the
+ * current posed mannequin frame (respecting pelvis tilt, spine bend/twist, and clavicle elevation/width!).
+ * In Stand pose this is the exact identity mapping.
+ */
+function bindTorsoToWorld(L: RigLandmarks, bx: number, by: number, bz: number): THREE.Vector3 {
+  const isMens = L.cut === 'mens';
+  const baseShoulderX = isMens ? 0.198 : 0.168;
+  const baseShoulderY = isMens ? 1.368 : 1.352;
+
+  const pChest = new THREE.Vector3(bx, by - 1.25, bz).applyQuaternion(L.torsoQuat).add(L.chest);
+  const pPelvis = new THREE.Vector3(bx, by - 0.89, bz).applyQuaternion(L.pelvisQuat).add(L.pelvis);
+
+  const torsoBlend = THREE.MathUtils.smoothstep(by, 0.90, 1.08);
+  const out = pPelvis.lerp(pChest, torsoBlend);
+
+  // Smooth clavicle offset transfer on upper shoulder & trapezius region (y = 1.27..1.43)
+  if (by >= 1.27 && Math.abs(bx) > 0.048) {
+    const isLeft = bx >= 0;
+    const sBind = new THREE.Vector3(isLeft ? baseShoulderX : -baseShoulderX, baseShoulderY, -0.006);
+    const sRigid = sBind.clone().sub(new THREE.Vector3(0, 1.25, 0)).applyQuaternion(L.torsoQuat).add(L.chest);
+    const sActual = isLeft ? L.leftShoulder : L.rightShoulder;
+    const delta = sActual.clone().sub(sRigid);
+    const yFac = THREE.MathUtils.clamp(1 - Math.abs(by - 1.36) / 0.10, 0, 1);
+    const xFac = THREE.MathUtils.clamp((Math.abs(bx) - 0.048) / (baseShoulderX - 0.048), 0, 1);
+    out.addScaledVector(delta, yFac * xFac * 0.92);
+  }
+
+  return out;
+}
+
+/** Map a bind-pose point with given leg bone (left/right thigh & shin) cleanly into current posed world coords */
+function bindLegToWorld(
+  L: RigLandmarks,
+  side: 'left' | 'right',
+  bx: number,
+  by: number,
+  bz: number,
+): THREE.Vector3 {
+  const isLeft = side === 'left';
+  const hipBindX = isLeft ? 0.092 : -0.092;
+  const hipBindY = 0.86;
+  const thighLen = 0.40;
+  const shinLen = 0.39;
+  const kneeBindY = hipBindY - thighLen;
+
+  const hip = isLeft ? L.leftHip : L.rightHip;
+  const knee = isLeft ? L.leftKnee : L.rightKnee;
+  const ankle = isLeft ? L.leftAnkle : L.rightAnkle;
+
+  // Pelvis-region upper hip blends smoothly into posed thigh->knee->ankle frame
+  if (by >= hipBindY) {
+    return bindTorsoToWorld(L, bx, by, bz);
+  }
+
+  const localX = bx - hipBindX;
+  const localZ = bz;
+
+  // Compute local orthonormal frame along posed leg axis
+  let center: THREE.Vector3;
+  let axis: THREE.Vector3;
+  if (by >= kneeBindY) {
+    const t = THREE.MathUtils.clamp((hipBindY - by) / thighLen, 0, 1);
+    center = hip.clone().lerp(knee, t);
+    axis = knee.clone().sub(hip).normalize();
+  } else {
+    const t = THREE.MathUtils.clamp((kneeBindY - by) / shinLen, 0, 1);
+    center = knee.clone().lerp(ankle, t);
+    axis = ankle.clone().sub(knee).normalize();
+  }
+
+  // Right-handed frame: +X lateral, +Z front, -Y down along leg axis
+  const refRight = new THREE.Vector3(1, 0, 0).applyQuaternion(isLeft ? L.leftThighQuat : L.rightThighQuat);
+  const frontAxis = new THREE.Vector3().crossVectors(refRight, axis).normalize();
+  if (frontAxis.z < -0.5) frontAxis.negate();
+  const rightAxis = new THREE.Vector3().crossVectors(axis, frontAxis).normalize();
+  if (rightAxis.x < 0) rightAxis.negate();
+
+  const legPt = center.addScaledVector(rightAxis, localX).addScaledVector(frontAxis, localZ);
+
+  // Smoothly blend top of thigh (y = 0.76..0.86) with pelvis frame so hip/glutes stay continuous
+  if (by > 0.76) {
+    const blend = THREE.MathUtils.smoothstep(by, 0.76, hipBindY);
+    const pelvPt = bindTorsoToWorld(L, bx, by, bz);
+    return legPt.lerp(pelvPt, blend);
+  }
+  return legPt;
+}
+
 function makeShoulderBlendedAttachment(
   vertexIndex: number,
   worldPos: THREE.Vector3,
   L: RigLandmarks,
   strength: number,
 ): VertexAttachment {
-  const sinRatio = THREE.MathUtils.clamp((worldPos.x - L.neckBase.x) / Math.max(0.08, L.shoulderHalfWidth), -1, 1);
+  const sinRatio = THREE.MathUtils.clamp(
+    (worldPos.x - L.neckBase.x) / Math.max(0.08, L.shoulderHalfWidth),
+    -1,
+    1,
+  );
   const absSide = Math.abs(sinRatio);
   const isLeft = sinRatio >= 0;
   const shoulderFrame: BoneFrameId = isLeft ? 'leftShoulder' : 'rightShoulder';
   const shoulderPos = isLeft ? L.leftShoulder : L.rightShoulder;
 
-  const offNeck = worldToBoneLocal(worldPos, L.neckBase, L.torsoQuat);
-  const offShoulder = worldToBoneLocal(worldPos, shoulderPos, L.torsoQuat);
-
   return {
     vertexIndex,
     frameA: 'neck',
-    offsetA: offNeck,
+    offsetA: worldToBoneLocal(worldPos, L.neckBase, L.torsoQuat),
     frameB: shoulderFrame,
-    offsetB: offShoulder,
+    offsetB: worldToBoneLocal(worldPos, shoulderPos, L.torsoQuat),
     blendB: THREE.MathUtils.smoothstep(absSide, 0.15, 0.92),
     strength,
   };
 }
 
 // ============================================================================
-// Reusable Parametric Cloth Builders
+// CORE BUILDER A: True Tailored Bodice + Sloped Shoulders + Real Armholes
+//                 + 1-to-1 Sewn Sleeves (Zero Floating Boxes / Zero Bags!)
 // ============================================================================
 
-interface TubePanelOptions {
+type SleeveStyle =
+  | 'fitted'
+  | 'wide_straight'
+  | 'hanging_rectangular'
+  | 'bell_curved'
+  | 'puff_gigot'
+  | 'puffer';
+
+interface TailoredTopConfig {
+  idPrefix: string;
+  colorSlot: ClothPanelSpec['colorSlot'];
+  sleeveColorSlot?: ClothPanelSpec['colorSlot'];
+  weave: FabricWeaveType;
+  bodyPattern?: PatternKey;
+  sleevePattern?: PatternKey;
+  /** Hem Y in bind pose (e.g. 0.74 for shirt, 0.16 for robe, 1.15 for cropped jeogori) */
+  yBottom: number;
+  /** Armpit height in bind pose (default 1.215 for fitted, 1.18 for wide traditional) */
+  armpitY?: number;
+  /** Split front down center into front_left & front_right panels (for shirt buttons, open robes, wrap kimono) */
+  splitFront: 'closed' | 'buttons' | 'open' | 'wrap';
+  /** For splitFront='buttons': 7-element boolean array (true = open) */
+  unbuttoned?: boolean[];
+  /** For splitFront='open': horizontal gap width in meters at front center (e.g. 0.035 for Nhật Bình/Haori) */
+  openFrontGap?: number;
+  /** For splitFront='wrap': cross-wrap front overlap (Kimono, Yukata, Hanfu, Hanbok) */
+  wrapOverlap?: number;
+  /** Optional side slit Y (below this Y, front & back side seams stay OPEN — e.g. Áo Dài tà!) */
+  sideSlitY?: number;
+  /** Tailoring ease in meters at chest, waist, hips, hem */
+  chestEase: number;
+  waistEase: number;
+  hipEase: number;
+  /** Extra skirt/robe flare below waist/hip (0 for fitted shirt, 0.12 for A-line robe) */
+  hemFlareX?: number;
+  hemFlareZ?: number;
+  /** Front neckline depth below neckBase (0.015 for high/buttoned, 0.055 for open V, 0.075 for kimono Y) */
+  frontNeckDrop: number;
+  backNeckDrop?: number;
+  /** Neck opening width fraction of shoulder span (default 0.30) */
+  neckWidthFrac?: number;
+  /** Optional rectangular collar cut (Nhật Bình) */
+  rectangularNeck?: boolean;
+  /** Optional curved shirttail hem */
+  shirttailHem?: boolean;
+  /** Optional horizontal waist belt cinch */
+  waistBeltY?: number;
+  waistBeltStrength?: number;
+  /** Optional quilted horizontal baffle ribs (Down Jacket) */
+  quiltedBaffles?: boolean;
+  /** Optional standing or folded collar sewn 1-to-1 to the neckline */
+  collar?: {
+    type: 'folded_shirt' | 'mandarin' | 'kimono_eri' | 'hanbok_dongjeong' | 'stand_puffer' | 'trench_lapel';
+    colorSlot: ClothPanelSpec['colorSlot'];
+    weave?: FabricWeaveType;
+    height?: number;
+  };
+  /** Sleeves (omitted for sleeveless garments) */
+  sleeves?: {
+    style: SleeveStyle;
+    lengthRatio: number;
+    fullness: number;
+    hangingDrop?: number;
+    stiffnessScale?: number;
+    windScale?: number;
+  };
+  /** Vertical rows below armpit (default 16..24) */
+  bodyRows?: number;
+  /** Horizontal half-columns per front/back half (default 10 => 40 around torso!) */
+  colsHalf?: number;
+  stiffnessScale?: number;
+  windScale?: number;
+  tailorShrink?: number;
+  layer?: number;
+  skinOffset?: number;
+  ignoreColliderTags?: string[];
+}
+
+interface BodiceResult {
+  panels: ClothPanelSpec[];
+  stitches: SeamStitchSpec[];
+}
+
+function buildTailoredTop(L: RigLandmarks, cfg: TailoredTopConfig): BodiceResult {
+  const cut = L.cut;
+  const isMens = cut === 'mens';
+  const baseShoulderX = isMens ? 0.198 : 0.168;
+  const neckBaseY = 1.412;
+  const armpitY = cfg.armpitY ?? 1.215;
+
+  const armholeRows = 8; // 8 rows from shoulder seam to armpit => 16-vertex closed armhole loop!
+  const bodyRows = cfg.bodyRows ?? (cfg.yBottom < 0.55 ? 22 : cfg.yBottom < 0.90 ? 16 : 10);
+  const totalRows = armholeRows + bodyRows;
+  const colsHalf = cfg.colsHalf ?? 10;
+  const neckCols = Math.max(2, Math.round(colsHalf * (cfg.neckWidthFrac ?? 0.32)));
+  const neckRadX = isMens ? 0.058 : 0.050;
+  // Shoulder seam extends slightly past deltoid edge so sleeve cap joins anatomically at acromion!
+  const shoulderEndX = baseShoulderX + (cfg.sleeves?.style === 'wide_straight' || cfg.sleeves?.style === 'hanging_rectangular' ? 0.018 : 0.008);
+  const topEase = Math.max(0.008, Math.min(0.016, cfg.chestEase * 0.72));
+
+  // Compute tailored radial ease at any bind-pose height y (smoothly hugging chest, waist, and hips!)
+  const evalEase = (y: number, theta: number): [number, number] => {
+    let easeX: number;
+    let easeZ: number;
+    if (y >= 1.23) {
+      easeX = cfg.chestEase;
+      easeZ = cfg.chestEase;
+    } else if (y >= 1.04) {
+      const t = (1.23 - y) / 0.19;
+      const st = t * t * (3 - 2 * t);
+      easeX = THREE.MathUtils.lerp(cfg.chestEase, cfg.waistEase, st);
+      easeZ = THREE.MathUtils.lerp(cfg.chestEase, cfg.waistEase, st);
+    } else if (y >= 0.87) {
+      const t = (1.04 - y) / 0.17;
+      const st = t * t * (3 - 2 * t);
+      easeX = THREE.MathUtils.lerp(cfg.waistEase, cfg.hipEase, st);
+      easeZ = THREE.MathUtils.lerp(cfg.waistEase, cfg.hipEase, st);
+    } else {
+      easeX = cfg.hipEase;
+      easeZ = cfg.hipEase;
+    }
+
+    // Optional A-line flare below waist/chest
+    const flareStartY = cfg.waistBeltY ?? 1.03;
+    if (y < flareStartY && (cfg.hemFlareX || cfg.hemFlareZ)) {
+      const ft = THREE.MathUtils.clamp((flareStartY - y) / Math.max(0.15, flareStartY - cfg.yBottom), 0, 1);
+      const flarePow = Math.pow(ft, 0.88);
+      easeX += (cfg.hemFlareX ?? 0) * flarePow;
+      easeZ += (cfg.hemFlareZ ?? 0) * flarePow;
+      // Subtle organic drape wave on wide lower robes/skirts so gravity buckles smoothly
+      const wave = Math.sin(theta * 9) * 0.006 * flarePow;
+      easeX += wave;
+      easeZ += wave;
+    }
+
+    // Optional waist belt gentle cinch
+    if (cfg.waistBeltY !== undefined) {
+      const dBelt = Math.abs(y - cfg.waistBeltY);
+      if (dBelt < 0.09) {
+        const pinch = Math.exp(-Math.pow(dBelt / 0.045, 2));
+        easeX = THREE.MathUtils.lerp(easeX, 0.011, pinch * 0.72);
+        easeZ = THREE.MathUtils.lerp(easeZ, 0.011, pinch * 0.72);
+      }
+    }
+
+    // Optional horizontal quilted puffer baffles
+    if (cfg.quiltedBaffles && y < 1.35) {
+      const baffle = Math.pow(Math.abs(Math.sin((1.35 - y) * 24)), 0.75) * 0.016;
+      easeX += baffle;
+      easeZ += baffle;
+    }
+
+    return [easeX, easeZ];
+  };
+
+  /**
+   * Evaluate exact 3D bind-pose point on Front (sideDir = +1) or Back (sideDir = -1)
+   * for normalized width s in [-1..+1] (s=-1 right, s=0 center, s=+1 left)
+   * and row r in [0..totalRows].
+   */
+  const evalBodicePoint = (
+    isFront: boolean,
+    r: number,
+    colSigned: number, // -colsHalf .. +colsHalf
+    frontEdgeSide?: 'left' | 'right', // for splitFront='open' or 'wrap'
+  ): THREE.Vector3 => {
+    const absCol = Math.abs(colSigned);
+    const signX = colSigned >= 0 ? 1 : -1;
+    const sAbs = absCol / colsHalf; // 0 at center, 1 at side seam/armhole
+
+    // Compute top-row (r=0) anatomical position: Neckline (absCol < neckCols) vs Shoulder Seam (absCol >= neckCols)
+    let topX: number;
+    let topY: number;
+    let topZ: number;
+    const shoulderRidgeZ = -0.006;
+
+    if (absCol >= neckCols) {
+      const shT = (absCol - neckCols) / Math.max(1, colsHalf - neckCols);
+      topX = signX * THREE.MathUtils.lerp(neckRadX, shoulderEndX, shT);
+      topY = sampleShoulderRidgeY(cut, Math.abs(topX)) + topEase;
+      topZ = shoulderRidgeZ;
+    } else {
+      const nT = absCol / Math.max(1, neckCols); // 0 at center, 1 at neck side
+      topX = signX * neckRadX * nT;
+      if (isFront) {
+        const dropProfile = cfg.rectangularNeck
+          ? 1.0
+          : Math.cos(nT * Math.PI * 0.5);
+        topY = neckBaseY - cfg.frontNeckDrop * dropProfile;
+        // Sample exact chest/collarbone surface at this neckline height!
+        const surf = sampleTrunkSurface(cut, Math.min(1.405, topY), signX * nT * Math.PI * 0.48);
+        topX = surf.x + surf.nx * (topEase * 0.9);
+        topZ = surf.z + surf.nz * (topEase * 0.9);
+        // Smoothly meet shoulder ridge at nT -> 1
+        if (nT > 0.7) {
+          const blend = (nT - 0.7) / 0.3;
+          const ridgeY = sampleShoulderRidgeY(cut, neckRadX) + topEase;
+          topY = THREE.MathUtils.lerp(topY, ridgeY, blend * 0.5);
+          topZ = THREE.MathUtils.lerp(topZ, shoulderRidgeZ, blend * 0.45);
+        }
+      } else {
+        const backDrop = cfg.backNeckDrop ?? 0.012;
+        topY = neckBaseY + 0.006 - backDrop * Math.cos(nT * Math.PI * 0.5);
+        const surf = sampleTrunkSurface(cut, Math.min(1.41, topY), Math.PI - signX * nT * Math.PI * 0.48);
+        topX = surf.x + surf.nx * (topEase * 0.9);
+        topZ = surf.z + surf.nz * (topEase * 0.9);
+      }
+    }
+
+    // Bottom hem Y (with optional curved shirttail hem)
+    let hemY = cfg.yBottom;
+    if (cfg.shirttailHem) {
+      hemY += Math.pow(sAbs, 2.2) * 0.055;
+    }
+
+    // Row height y
+    let y: number;
+    if (r <= armholeRows) {
+      const uArm = r / armholeRows;
+      // Smooth curved armhole progression from topY down to armpitY
+      y = THREE.MathUtils.lerp(topY, armpitY, Math.pow(uArm, 0.95));
+    } else {
+      const uBody = (r - armholeRows) / Math.max(1, bodyRows);
+      y = THREE.MathUtils.lerp(armpitY, hemY, uBody);
+    }
+
+    // Angle theta around torso (Front: -PI/2..+PI/2, Back: +PI/2..+3PI/2)
+    let theta: number;
+    if (isFront) {
+      let sEff = colSigned / colsHalf; // -1..+1
+      // Open-front gap (Nhật Bình / Haori) or wrap overlap (Kimono / Yukata / Hanfu)
+      if (frontEdgeSide && cfg.splitFront === 'open' && cfg.openFrontGap) {
+        const gapFrac = cfg.openFrontGap / Math.max(0.12, L.chestRadiusX);
+        if (frontEdgeSide === 'left') {
+          sEff = THREE.MathUtils.lerp(gapFrac, 1.0, sAbs);
+        } else {
+          sEff = -THREE.MathUtils.lerp(gapFrac, 1.0, sAbs);
+        }
+      } else if (frontEdgeSide && cfg.splitFront === 'wrap' && cfg.wrapOverlap) {
+        const ovFrac = cfg.wrapOverlap;
+        // Authentic left-over-right wrap (left panel crosses slightly past center to -X, right tucks under!)
+        if (frontEdgeSide === 'left') {
+          sEff = THREE.MathUtils.lerp(-ovFrac, 1.0, sAbs);
+        } else {
+          sEff = -THREE.MathUtils.lerp(-ovFrac * 0.65, 1.0, sAbs);
+        }
+      }
+      theta = sEff * (Math.PI * 0.5);
+    } else {
+      // Back: colSigned = +colsHalf (left side +X) -> theta = +PI/2, colSigned = 0 (back center -Z) -> PI, colSigned = -colsHalf (right side -X) -> 3PI/2
+      theta = Math.PI - (colSigned / colsHalf) * (Math.PI * 0.5);
+    }
+
+    // Sample EXACT human trunk anatomy at (y, theta)
+    const surfY = THREE.MathUtils.clamp(y, 0.77, 1.41);
+    const surf = sampleTrunkSurface(cut, surfY, theta);
+    const [easeX, easeZ] = evalEase(y, theta);
+
+    // Extra subtle layer clearance for outer left wrap lapel over inner right wrap
+    let wrapZBoost = 0;
+    if (isFront && cfg.splitFront === 'wrap' && frontEdgeSide === 'left' && sAbs < 0.45) {
+      wrapZBoost = 0.008 * (1 - sAbs / 0.45);
+    }
+
+    // Below pelvis floor (y < 0.77), preserve hip cross-section + flare cleanly (for long robes/Áo Dài!)
+    let bx: number;
+    let bz: number;
+    if (y >= 0.77) {
+      bx = surf.x + surf.nx * easeX;
+      bz = surf.z + surf.nz * easeZ + wrapZBoost;
+    } else {
+      const hipSurf = sampleTrunkSurface(cut, 0.84, theta);
+      bx = hipSurf.x + hipSurf.nx * easeX;
+      bz = hipSurf.z + hipSurf.nz * easeZ + wrapZBoost;
+    }
+
+    // Blend upper shoulder/armhole rows smoothly into the exact shoulder ridge seam (r = 0)!
+    if (r === 0) {
+      if (isFront && frontEdgeSide && cfg.splitFront === 'open' && cfg.openFrontGap && absCol < neckCols) {
+        return new THREE.Vector3(bx, topY, bz);
+      }
+      return new THREE.Vector3(topX, topY, topZ);
+    }
+
+    if (r < armholeRows) {
+      const uArm = r / armholeRows;
+      // Smoothly transition from shoulder ridge (z = -0.006) down onto the chest/back contour!
+      const ridgeBlend = Math.pow(1 - uArm, 1.65);
+
+      // For outer armhole edge (sAbs === 1), curve smoothly around the deltoid/armhole opening!
+      if (absCol === colsHalf) {
+        const armholeCurve = Math.sin(uArm * Math.PI);
+        const deltoidX = signX * THREE.MathUtils.lerp(shoulderEndX, surf.rx + easeX, Math.pow(uArm, 1.15));
+        // Slight outward anatomical armhole curvature: front bows +Z, back bows -Z around the upper arm!
+        const armDepth = (isFront ? 1 : -1) * (0.044 + cfg.chestEase * 0.35) * Math.pow(armholeCurve, 0.85);
+        bx = deltoidX;
+        bz = shoulderRidgeZ + armDepth;
+      } else if (absCol >= neckCols) {
+        bx = THREE.MathUtils.lerp(bx, topX, ridgeBlend * 0.82);
+        bz = THREE.MathUtils.lerp(bz, topZ, ridgeBlend * 0.90);
+      } else {
+        // Near neckline: blend smoothly onto the exact collarbone/chest/nape surface
+        bx = THREE.MathUtils.lerp(bx, topX, ridgeBlend * 0.6);
+        bz = THREE.MathUtils.lerp(bz, topZ, ridgeBlend * 0.65);
+      }
+    }
+
+    // Subtle organic drape micro-seed on lower torso so gravity creates realistic soft folds
+    if (r > armholeRows + 1) {
+      const vLow = (r - armholeRows) / Math.max(1, bodyRows);
+      const seed = (Math.sin(theta * 7 + vLow * 3.5) * 0.0014 + Math.cos(theta * 11 - vLow * 2.5) * 0.0009) * vLow;
+      bx += surf.nx * seed;
+      bz += surf.nz * seed;
+    }
+
+    return new THREE.Vector3(bx, y, bz);
+  };
+
+  const panels: ClothPanelSpec[] = [];
+  const stitches: SeamStitchSpec[] = [];
+  const layer = cfg.layer ?? 1;
+  const skinOffset = cfg.skinOffset ?? (layer === 0 ? 0.0048 : 0.0062);
+
+  // Helper to assign smooth incremental pose-delta bone transport per bodice vertex
+  // (0 force when still; smoothly carries shoulder/armhole/chest/waist with rapid pose changes!)
+  const assignBodiceTransport = (
+    bt: BoneTransportSpec,
+    vIdx: number,
+    r: number,
+    colSigned: number,
+    bindY: number,
+  ) => {
+    const absCol = Math.abs(colSigned);
+    const isLeft = colSigned >= 0;
+    const shIdx = isLeft ? BONE_FRAME_INDEX.leftShoulder : BONE_FRAME_INDEX.rightShoulder;
+    if (r <= armholeRows && absCol >= neckCols) {
+      // Shoulder & armhole zone follows clavicle elevation/protraction cleanly (Shrug / Arm Up / Crossed!)
+      const shBlend = THREE.MathUtils.smoothstep(absCol, neckCols, colsHalf);
+      bt.frameA[vIdx] = BONE_FRAME_INDEX.torso;
+      bt.frameB[vIdx] = shIdx;
+      bt.blendB[vIdx] = shBlend;
+      const armRowFactor = r <= 2 ? 0.68 : THREE.MathUtils.lerp(0.68, 0.56, r / armholeRows);
+      bt.follow[vIdx] = THREE.MathUtils.lerp(0.36, armRowFactor, shBlend);
+    } else if (bindY >= 0.86) {
+      // Upper chest -> waist -> hip smooth torso/pelvis blend
+      const pelvisBlend = 1 - THREE.MathUtils.smoothstep(bindY, 0.90, 1.12);
+      bt.frameA[vIdx] = BONE_FRAME_INDEX.torso;
+      bt.frameB[vIdx] = BONE_FRAME_INDEX.pelvis;
+      bt.blendB[vIdx] = pelvisBlend;
+      bt.follow[vIdx] = THREE.MathUtils.lerp(0.30, 0.24, pelvisBlend);
+    } else {
+      // Lower skirt/robe tails below hips stay free for dynamic swing!
+      bt.frameA[vIdx] = BONE_FRAME_INDEX.pelvis;
+      bt.frameB[vIdx] = BONE_FRAME_INDEX.pelvis;
+      bt.blendB[vIdx] = 0;
+      bt.follow[vIdx] = THREE.MathUtils.clamp((bindY - 0.72) / 0.14, 0, 1) * 0.20;
+    }
+  };
+
+  // Build Back Panel (single continuous back panel, col index 0 = left +X .. 2*colsHalf = right -X so outward normal is -Z!)
+  const backCols = colsHalf * 2;
+  const backTopo = createGridTopology(totalRows, backCols, false);
+  const backPos: number[] = [];
+  const backUvs: number[] = [];
+  const backInvMass: number[] = [];
+  const backAtts: VertexAttachment[] = [];
+  const backVertCount = (totalRows + 1) * backTopo.stride;
+  const backBT: BoneTransportSpec = {
+    frameA: new Uint8Array(backVertCount),
+    frameB: new Uint8Array(backVertCount),
+    blendB: new Float32Array(backVertCount),
+    follow: new Float32Array(backVertCount),
+  };
+
+  for (let r = 0; r <= totalRows; r++) {
+    const v = r / totalRows;
+    for (let c = 0; c <= backCols; c++) {
+      // c = 0 -> left (+colsHalf), c = backCols -> right (-colsHalf)
+      const colSigned = colsHalf - c;
+      const bindPt = evalBodicePoint(false, r, colSigned);
+      const wp = bindTorsoToWorld(L, bindPt.x, bindPt.y, bindPt.z);
+      const vIdx = r * backTopo.stride + c;
+      backPos.push(wp.x, wp.y, wp.z);
+      backUvs.push(THREE.MathUtils.lerp(0.25, 0.75, c / backCols), v);
+      assignBodiceTransport(backBT, vIdx, r, colSigned, bindPt.y);
+
+      // Minimal physically realistic back-of-neck nape tack ONLY (keeps garment centered during extreme poses,
+      // while leaving shoulders, chest, bust, waist, and sleeves 100% FREE to drape physically!)
+      let att: VertexAttachment | null = null;
+      if (r === 0 && Math.abs(colSigned) <= Math.max(1, Math.floor(neckCols * 0.7))) {
+        att = {
+          vertexIndex: vIdx,
+          frameA: 'neck',
+          offsetA: worldToBoneLocal(wp, L.neckBase, L.torsoQuat),
+          strength: 0.78,
+        };
+      } else if (cfg.splitFront === 'open' && r === 0 && Math.abs(colSigned) <= neckCols + 1) {
+        // Open-front robes (Nhật Bình / Haori): subtle collar-corner shoulder stay so coat doesn't slide off back
+        att = makeShoulderBlendedAttachment(vIdx, wp, L, 0.42);
+      } else if (cfg.waistBeltY !== undefined && Math.abs(bindPt.y - cfg.waistBeltY) < 0.024) {
+        att = {
+          vertexIndex: vIdx,
+          frameA: 'pelvis',
+          offsetA: worldToBoneLocal(wp, L.pelvis, L.pelvisQuat),
+          strength: cfg.waistBeltStrength ?? 0.36,
+        };
+      }
+
+      if (att) {
+        backAtts.push(att);
+        backInvMass.push(att.strength >= 0.99 ? 0 : 1.0);
+      } else {
+        backInvMass.push(1.0);
+      }
+    }
+  }
+
+  const backId = `${cfg.idPrefix}_bodice_back`;
+  panels.push({
+    id: backId,
+    colorSlot: cfg.colorSlot,
+    positions: backPos,
+    uvs: backUvs,
+    indices: backTopo.indices,
+    invMasses: backInvMass,
+    stretchEdges: backTopo.stretchEdges,
+    shearEdges: backTopo.shearEdges,
+    bendEdges: [],
+    attachments: backAtts,
+    boneTransport: backBT,
+    weave: cfg.weave,
+    pattern: cfg.bodyPattern,
+    stiffnessScale: cfg.stiffnessScale ?? 1.0,
+    windScale: cfg.windScale ?? 0.95,
+    tailorShrink: cfg.tailorShrink ?? 0.97,
+    layer,
+    skinOffset,
+    ignoreColliderTags: cfg.ignoreColliderTags,
+  });
+
+  // Track armhole & neckline vertex references for 1-to-1 stitching!
+  const leftArmholeVerts: Array<{ panelId: string; vIdx: number; pos: THREE.Vector3 }> = [];
+  const rightArmholeVerts: Array<{ panelId: string; vIdx: number; pos: THREE.Vector3 }> = [];
+  const necklineVerts: Array<{ panelId: string; vIdx: number; pos: THREE.Vector3; isFront: boolean }> = [];
+
+  const getBackV = (r: number, colSigned: number) => r * backTopo.stride + (colsHalf - colSigned);
+  const getPosOf = (arr: number[], vIdx: number) =>
+    new THREE.Vector3(arr[vIdx * 3], arr[vIdx * 3 + 1], arr[vIdx * 3 + 2]);
+
+  if (cfg.splitFront === 'closed') {
+    // Single continuous Front panel (col 0 = right -X .. 2*colsHalf = left +X)
+    const frontCols = colsHalf * 2;
+    const frontTopo = createGridTopology(totalRows, frontCols, false);
+    const frontPos: number[] = [];
+    const frontUvs: number[] = [];
+    const frontInvMass: number[] = [];
+    const frontAtts: VertexAttachment[] = [];
+    const frontVertCount = (totalRows + 1) * frontTopo.stride;
+    const frontBT: BoneTransportSpec = {
+      frameA: new Uint8Array(frontVertCount),
+      frameB: new Uint8Array(frontVertCount),
+      blendB: new Float32Array(frontVertCount),
+      follow: new Float32Array(frontVertCount),
+    };
+
+    for (let r = 0; r <= totalRows; r++) {
+      const v = r / totalRows;
+      for (let c = 0; c <= frontCols; c++) {
+        const colSigned = c - colsHalf; // -colsHalf .. +colsHalf
+        const bindPt = evalBodicePoint(true, r, colSigned);
+        const wp = bindTorsoToWorld(L, bindPt.x, bindPt.y, bindPt.z);
+        const vIdx = r * frontTopo.stride + c;
+        frontPos.push(wp.x, wp.y, wp.z);
+        frontUvs.push(c / frontCols, v);
+        assignBodiceTransport(frontBT, vIdx, r, colSigned, bindPt.y);
+
+        let att: VertexAttachment | null = null;
+        if (cfg.waistBeltY !== undefined && Math.abs(bindPt.y - cfg.waistBeltY) < 0.024) {
+          att = {
+            vertexIndex: vIdx,
+            frameA: 'pelvis',
+            offsetA: worldToBoneLocal(wp, L.pelvis, L.pelvisQuat),
+            strength: cfg.waistBeltStrength ?? 0.36,
+          };
+        }
+        if (att) {
+          frontAtts.push(att);
+          frontInvMass.push(att.strength >= 0.99 ? 0 : 1.0);
+        } else {
+          frontInvMass.push(1.0);
+        }
+      }
+    }
+
+    const frontId = `${cfg.idPrefix}_bodice_front`;
+    panels.push({
+      id: frontId,
+      colorSlot: cfg.colorSlot,
+      positions: frontPos,
+      uvs: frontUvs,
+      indices: frontTopo.indices,
+      invMasses: frontInvMass,
+      stretchEdges: frontTopo.stretchEdges,
+      shearEdges: frontTopo.shearEdges,
+      bendEdges: [],
+      attachments: frontAtts,
+      boneTransport: frontBT,
+      weave: cfg.weave,
+      pattern: cfg.bodyPattern,
+      stiffnessScale: cfg.stiffnessScale ?? 1.0,
+      windScale: cfg.windScale ?? 0.95,
+      tailorShrink: cfg.tailorShrink ?? 0.97,
+      layer,
+      skinOffset,
+      ignoreColliderTags: cfg.ignoreColliderTags,
+    });
+
+    const getFrontV = (r: number, colSigned: number) => r * frontTopo.stride + (colSigned + colsHalf);
+
+    // 1. Left & Right Shoulder Seams (r = 0, |colSigned| >= neckCols) -> 1-to-1 welded stitches!
+    for (let cs = neckCols; cs <= colsHalf; cs++) {
+      stitches.push({ panelA: frontId, vertexA: getFrontV(0, cs), panelB: backId, vertexB: getBackV(0, cs), restLen: 0.001, compliance: 1e-7 });
+      stitches.push({ panelA: frontId, vertexA: getFrontV(0, -cs), panelB: backId, vertexB: getBackV(0, -cs), restLen: 0.001, compliance: 1e-7 });
+    }
+
+    // 2. Left & Right Side Seams (from armpit r=armholeRows down to sideSlitY or hem!)
+    for (let r = armholeRows; r <= totalRows; r++) {
+      const bindY = evalBodicePoint(true, r, colsHalf).y;
+      if (cfg.sideSlitY !== undefined && bindY < cfg.sideSlitY) continue;
+      stitches.push({ panelA: frontId, vertexA: getFrontV(r, colsHalf), panelB: backId, vertexB: getBackV(r, colsHalf), restLen: 0.001, compliance: 1e-7 });
+      stitches.push({ panelA: frontId, vertexA: getFrontV(r, -colsHalf), panelB: backId, vertexB: getBackV(r, -colsHalf), restLen: 0.001, compliance: 1e-7 });
+    }
+
+    // 3. Collect closed Left & Right Armhole Loops (order: top shoulder -> front down -> armpit -> back up)
+    for (let r = 0; r <= armholeRows; r++) {
+      const vf = getFrontV(r, colsHalf);
+      leftArmholeVerts.push({ panelId: frontId, vIdx: vf, pos: getPosOf(frontPos, vf) });
+      const vfr = getFrontV(r, -colsHalf);
+      rightArmholeVerts.push({ panelId: frontId, vIdx: vfr, pos: getPosOf(frontPos, vfr) });
+    }
+    for (let r = armholeRows - 1; r >= 1; r--) {
+      const vb = getBackV(r, colsHalf);
+      leftArmholeVerts.push({ panelId: backId, vIdx: vb, pos: getPosOf(backPos, vb) });
+      const vbr = getBackV(r, -colsHalf);
+      rightArmholeVerts.push({ panelId: backId, vIdx: vbr, pos: getPosOf(backPos, vbr) });
+    }
+
+    // 4. Collect Neckline Loop (front right -> front center -> front left -> back left -> back center -> back right)
+    for (let cs = -neckCols; cs <= neckCols; cs++) {
+      const vf = getFrontV(0, cs);
+      necklineVerts.push({ panelId: frontId, vIdx: vf, pos: getPosOf(frontPos, vf), isFront: true });
+    }
+    for (let cs = neckCols - 1; cs >= -(neckCols - 1); cs--) {
+      const vb = getBackV(0, cs);
+      necklineVerts.push({ panelId: backId, vIdx: vb, pos: getPosOf(backPos, vb), isFront: false });
+    }
+  } else {
+    // Split Front: front_left (colSigned 0..+colsHalf) & front_right (colSigned -colsHalf..0)
+    const halfTopo = createGridTopology(totalRows, colsHalf, false);
+
+    const buildHalf = (side: 'left' | 'right') => {
+      const isLeft = side === 'left';
+      const pos: number[] = [];
+      const uvs: number[] = [];
+      const invMass: number[] = [];
+      const atts: VertexAttachment[] = [];
+      const halfVertCount = (totalRows + 1) * halfTopo.stride;
+      const halfBT: BoneTransportSpec = {
+        frameA: new Uint8Array(halfVertCount),
+        frameB: new Uint8Array(halfVertCount),
+        blendB: new Float32Array(halfVertCount),
+        follow: new Float32Array(halfVertCount),
+      };
+
+      for (let r = 0; r <= totalRows; r++) {
+        const v = r / totalRows;
+        for (let c = 0; c <= colsHalf; c++) {
+          const colSigned = isLeft ? c : c - colsHalf;
+          const bindPt = evalBodicePoint(true, r, colSigned, side);
+          const wp = bindTorsoToWorld(L, bindPt.x, bindPt.y, bindPt.z);
+          const vIdx = r * halfTopo.stride + c;
+          pos.push(wp.x, wp.y, wp.z);
+          const u = isLeft
+            ? THREE.MathUtils.lerp(0.0, 0.25, c / colsHalf)
+            : THREE.MathUtils.lerp(0.75, 1.0, c / colsHalf);
+          uvs.push(u, v);
+          assignBodiceTransport(halfBT, vIdx, r, colSigned, bindPt.y);
+
+          let att: VertexAttachment | null = null;
+          if (cfg.waistBeltY !== undefined && Math.abs(bindPt.y - cfg.waistBeltY) < 0.024) {
+            att = {
+              vertexIndex: vIdx,
+              frameA: 'pelvis',
+              offsetA: worldToBoneLocal(wp, L.pelvis, L.pelvisQuat),
+              strength: cfg.waistBeltStrength ?? 0.36,
+            };
+          } else if (cfg.splitFront === 'open' && r === 0 && Math.abs(colSigned) <= neckCols + 1) {
+            att = makeShoulderBlendedAttachment(vIdx, wp, L, 0.42);
+          }
+
+          if (att) {
+            atts.push(att);
+            invMass.push(att.strength >= 0.99 ? 0 : 1.0);
+          } else {
+            invMass.push(1.0);
+          }
+        }
+      }
+
+      const id = `${cfg.idPrefix}_bodice_front_${side}`;
+      panels.push({
+        id,
+        colorSlot: cfg.colorSlot,
+        positions: pos,
+        uvs,
+        indices: halfTopo.indices,
+        invMasses: invMass,
+        stretchEdges: halfTopo.stretchEdges,
+        shearEdges: halfTopo.shearEdges,
+        bendEdges: [],
+        attachments: atts,
+        boneTransport: halfBT,
+        weave: cfg.weave,
+        pattern: cfg.bodyPattern,
+        stiffnessScale: cfg.stiffnessScale ?? 1.0,
+        windScale: cfg.windScale ?? 0.95,
+        tailorShrink: cfg.tailorShrink ?? 0.97,
+        layer,
+        skinOffset: cfg.splitFront === 'wrap' && isLeft ? skinOffset + 0.002 : skinOffset,
+        ignoreColliderTags: cfg.ignoreColliderTags,
+      });
+      return { id, pos };
+    };
+
+    const frontL = buildHalf('left');
+    const frontR = buildHalf('right');
+    const getFL = (r: number, colSigned: number) => r * halfTopo.stride + colSigned; // colSigned 0..colsHalf
+    const getFR = (r: number, colSigned: number) => r * halfTopo.stride + (colSigned + colsHalf); // colSigned -colsHalf..0
+
+    // 1. Shoulder Seams (r = 0, |colSigned| >= neckCols)
+    for (let cs = neckCols; cs <= colsHalf; cs++) {
+      stitches.push({ panelA: frontL.id, vertexA: getFL(0, cs), panelB: backId, vertexB: getBackV(0, cs), restLen: 0.001, compliance: 1e-7 });
+      stitches.push({ panelA: frontR.id, vertexA: getFR(0, -cs), panelB: backId, vertexB: getBackV(0, -cs), restLen: 0.001, compliance: 1e-7 });
+    }
+
+    // 2. Side Seams (below armpit down to slit/hem)
+    for (let r = armholeRows; r <= totalRows; r++) {
+      const bindY = evalBodicePoint(true, r, colsHalf, 'left').y;
+      if (cfg.sideSlitY !== undefined && bindY < cfg.sideSlitY) continue;
+      stitches.push({ panelA: frontL.id, vertexA: getFL(r, colsHalf), panelB: backId, vertexB: getBackV(r, colsHalf), restLen: 0.001, compliance: 1e-7 });
+      stitches.push({ panelA: frontR.id, vertexA: getFR(r, -colsHalf), panelB: backId, vertexB: getBackV(r, -colsHalf), restLen: 0.001, compliance: 1e-7 });
+    }
+
+    // 3. Center-Front Button Placket or Wrap Seam!
+    if (cfg.splitFront === 'buttons') {
+      const unbuttoned = cfg.unbuttoned ?? [false, false, false, false, false, false, false];
+      for (let r = 0; r <= totalRows; r++) {
+        const btnIdx = Math.min(6, Math.floor((r / Math.max(1, totalRows)) * 7));
+        if (!unbuttoned[btnIdx]) {
+          stitches.push({
+            panelA: frontL.id,
+            vertexA: getFL(r, 0),
+            panelB: frontR.id,
+            vertexB: getFR(r, 0),
+            restLen: 0.0005,
+            compliance: 1e-7,
+          });
+        }
+      }
+    } else if (cfg.splitFront === 'wrap') {
+      // Cross-wrapped kimono/hanfu/hanbok: stitch overlapping front edges cleanly below the Y-collar cross point!
+      const crossRow = Math.round(armholeRows * 0.95);
+      for (let r = crossRow; r <= totalRows; r++) {
+        const targetColR = -Math.min(colsHalf - 2, Math.max(1, Math.round(colsHalf * (cfg.wrapOverlap ?? 0.25))));
+        stitches.push({
+          panelA: frontL.id,
+          vertexA: getFL(r, 0),
+          panelB: frontR.id,
+          vertexB: getFR(r, targetColR),
+          restLen: 0.006,
+          compliance: 3e-6,
+        });
+      }
+    }
+
+    // 4. Armhole loops
+    for (let r = 0; r <= armholeRows; r++) {
+      const vfl = getFL(r, colsHalf);
+      leftArmholeVerts.push({ panelId: frontL.id, vIdx: vfl, pos: getPosOf(frontL.pos, vfl) });
+      const vfr = getFR(r, -colsHalf);
+      rightArmholeVerts.push({ panelId: frontR.id, vIdx: vfr, pos: getPosOf(frontR.pos, vfr) });
+    }
+    for (let r = armholeRows - 1; r >= 1; r--) {
+      const vb = getBackV(r, colsHalf);
+      leftArmholeVerts.push({ panelId: backId, vIdx: vb, pos: getPosOf(backPos, vb) });
+      const vbr = getBackV(r, -colsHalf);
+      rightArmholeVerts.push({ panelId: backId, vIdx: vbr, pos: getPosOf(backPos, vbr) });
+    }
+
+    // 5. Neckline Loop (right-front -> back -> left-front, open at front center if unbuttoned/open!)
+    for (let cs = 0; cs >= -neckCols; cs--) {
+      const vfr = getFR(0, cs);
+      necklineVerts.push({ panelId: frontR.id, vIdx: vfr, pos: getPosOf(frontR.pos, vfr), isFront: true });
+    }
+    for (let cs = -(neckCols - 1); cs <= neckCols - 1; cs++) {
+      const vb = getBackV(0, cs);
+      necklineVerts.push({ panelId: backId, vIdx: vb, pos: getPosOf(backPos, vb), isFront: false });
+    }
+    for (let cs = neckCols; cs >= 0; cs--) {
+      const vfl = getFL(0, cs);
+      necklineVerts.push({ panelId: frontL.id, vIdx: vfl, pos: getPosOf(frontL.pos, vfl), isFront: true });
+    }
+  }
+
+  // ---- Build Tailored Collar Sewn 1-to-1 to Bodice Neckline ----
+  if (cfg.collar && necklineVerts.length >= 6) {
+    const colCfg = cfg.collar;
+    const isClosedLoop = cfg.splitFront === 'closed';
+    const nCols = isClosedLoop ? necklineVerts.length : necklineVerts.length - 1;
+    const isFolded = colCfg.type === 'folded_shirt' || colCfg.type === 'trench_lapel';
+    const cRows = isFolded ? 4 : 3;
+    const colTopo = createGridTopology(cRows, nCols, isClosedLoop);
+    const cPos: number[] = [];
+    const cUvs: number[] = [];
+    const cInvMass: number[] = [];
+    const cAtts: VertexAttachment[] = [];
+    const colH = colCfg.height ?? (colCfg.type === 'mandarin' ? 0.034 : colCfg.type === 'stand_puffer' ? 0.046 : 0.028);
+    const colId = `${cfg.idPrefix}_collar`;
+    const colVertCount = (cRows + 1) * colTopo.stride;
+    const colBT: BoneTransportSpec = {
+      frameA: new Uint8Array(colVertCount).fill(BONE_FRAME_INDEX.neck),
+      frameB: new Uint8Array(colVertCount).fill(BONE_FRAME_INDEX.torso),
+      blendB: new Float32Array(colVertCount),
+      follow: new Float32Array(colVertCount).fill(0.55),
+    };
+
+    for (let r = 0; r <= cRows; r++) {
+      const v = r / cRows;
+      for (let c = 0; c < colTopo.stride; c++) {
+        const anchor = necklineVerts[c % necklineVerts.length];
+        const base = anchor.pos;
+        const neckCenter = new THREE.Vector3(L.neckBase.x, base.y, L.neckBase.z);
+        const radial = base.clone().sub(neckCenter);
+        radial.y = 0;
+        if (radial.lengthSq() < 1e-5) radial.set(0, 0, 1);
+        else radial.normalize();
+        const upAxis = new THREE.Vector3(0, 1, 0).applyQuaternion(L.torsoQuat);
+
+        let pt = base.clone();
+        if (isFolded) {
+          // Rows 0..2 stand snugly around the neck; rows 2..4 fold closely DOWN onto clavicles & shoulders!
+          const standH = anchor.isFront ? colH * 0.88 : colH;
+          if (r <= 2) {
+            const upT = r / 2;
+            pt.addScaledVector(upAxis, upT * standH).addScaledVector(radial, upT * 0.002);
+          } else {
+            const foldT = (r - 2) / (cRows - 2);
+            const dropAmt = colCfg.type === 'trench_lapel' ? 0.050 : standH + 0.011;
+            const outAmt = colCfg.type === 'trench_lapel' ? 0.020 : 0.014;
+            pt.addScaledVector(upAxis, standH - foldT * dropAmt).addScaledVector(radial, 0.005 + foldT * outAmt);
+          }
+        } else if (colCfg.type === 'kimono_eri' || colCfg.type === 'hanbok_dongjeong') {
+          const stand = colCfg.type === 'hanbok_dongjeong' ? 0.018 : 0.022;
+          pt.addScaledVector(upAxis, v * stand).addScaledVector(radial, v * 0.004);
+        } else {
+          pt.addScaledVector(upAxis, v * colH).addScaledVector(radial, -v * 0.004);
+        }
+
+        const vIdx = r * colTopo.stride + c;
+        cPos.push(pt.x, pt.y, pt.z);
+        cUvs.push(c / Math.max(1, nCols), v);
+
+        if (r === 0) {
+          stitches.push({
+            panelA: colId,
+            vertexA: vIdx,
+            panelB: anchor.panelId,
+            vertexB: anchor.vIdx,
+            restLen: 0.0008,
+            compliance: 1e-7,
+          });
+          if (!anchor.isFront && Math.abs(base.x - L.neckBase.x) < 0.03) {
+            cAtts.push({
+              vertexIndex: vIdx,
+              frameA: 'neck',
+              offsetA: worldToBoneLocal(pt, L.neckBase, L.torsoQuat),
+              strength: 0.72,
+            });
+          }
+        }
+        cInvMass.push(1.0);
+      }
+    }
+
+    panels.push({
+      id: colId,
+      colorSlot: colCfg.colorSlot,
+      positions: cPos,
+      uvs: cUvs,
+      indices: colTopo.indices,
+      invMasses: cInvMass,
+      stretchEdges: colTopo.stretchEdges,
+      shearEdges: colTopo.shearEdges,
+      bendEdges: [],
+      attachments: cAtts,
+      boneTransport: colBT,
+      weave: colCfg.weave ?? cfg.weave,
+      stiffnessScale: isFolded ? 1.75 : 2.0,
+      windScale: 0.12,
+      preservePleatAngles: isFolded ? 0.78 : 0.65,
+      layer: layer + 1,
+      skinOffset: skinOffset + 0.002,
+      ignoreColliderTags: cfg.ignoreColliderTags,
+    });
+  }
+
+  // ---- Build Left & Right Sleeves Sewn 1-to-1 Directly Into the Closed Armhole Loops! ----
+  if (cfg.sleeves) {
+    for (const side of ['left', 'right'] as const) {
+      const armholeLoop = side === 'left' ? leftArmholeVerts : rightArmholeVerts;
+      const sleeveResult = buildArmholeSewnSleeve(L, {
+        id: `${cfg.idPrefix}_sleeve_${side === 'left' ? 'l' : 'r'}`,
+        side,
+        armholeLoop,
+        colorSlot: cfg.sleeveColorSlot ?? cfg.colorSlot,
+        weave: cfg.weave,
+        pattern: cfg.sleevePattern,
+        style: cfg.sleeves.style,
+        lengthRatio: cfg.sleeves.lengthRatio,
+        fullness: cfg.sleeves.fullness,
+        hangingDrop: cfg.sleeves.hangingDrop,
+        stiffnessScale: cfg.sleeves.stiffnessScale ?? cfg.stiffnessScale ?? 1.0,
+        windScale: cfg.sleeves.windScale ?? 1.05,
+        layer,
+        skinOffset,
+      });
+      panels.push(sleeveResult.panel);
+      stitches.push(...sleeveResult.stitches);
+    }
+  }
+
+  return { panels, stitches };
+}
+
+interface ArmholeSleeveOpts {
+  id: string;
+  side: 'left' | 'right';
+  armholeLoop: Array<{ panelId: string; vIdx: number; pos: THREE.Vector3 }>;
+  colorSlot: ClothPanelSpec['colorSlot'];
+  weave: FabricWeaveType;
+  pattern?: PatternKey;
+  style: SleeveStyle;
+  lengthRatio: number;
+  fullness: number;
+  hangingDrop?: number;
+  stiffnessScale: number;
+  windScale: number;
+  layer: number;
+  skinOffset: number;
+}
+
+/**
+ * Builds a sleeve whose top ring (row 0) matches the bodice's closed armhole loop
+ * 1-to-1 vertex-for-vertex, then transitions smoothly along the posed upper arm -> elbow -> wrist
+ * using exact anatomical arm radii (sampleArmRadius + tailored ease) — ZERO floating arm tubes,
+ * ZERO air-glued top seams, and authentic elbow crease compression folds!
+ */
+function buildArmholeSewnSleeve(
+  L: RigLandmarks,
+  opts: ArmholeSleeveOpts,
+): { panel: ClothPanelSpec; stitches: SeamStitchSpec[] } {
+  const isLeft = opts.side === 'left';
+  const sideSign = isLeft ? 1 : -1;
+  const shoulder = isLeft ? L.leftShoulder : L.rightShoulder;
+  const elbow = isLeft ? L.leftElbow : L.rightElbow;
+  const wrist = isLeft ? L.leftWrist : L.rightWrist;
+  const upperLen = shoulder.distanceTo(elbow);
+  const forearmLen = elbow.distanceTo(wrist);
+  const totalArmLen = upperLen + forearmLen;
+  const effectiveLen = totalArmLen * opts.lengthRatio;
+
+  const cols = opts.armholeLoop.length; // Exact 1-to-1 match with bodice armhole!
+  const rows = opts.lengthRatio < 0.55 ? 12 : 22;
+
+  const { indices, stretchEdges, shearEdges, stride } = createGridTopology(rows, cols, true);
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const invMasses: number[] = [];
+  const attachments: VertexAttachment[] = [];
+  const stitches: SeamStitchSpec[] = [];
+
+  const vertCount = (rows + 1) * stride;
+  const sleeveBT: BoneTransportSpec = {
+    frameA: new Uint8Array(vertCount),
+    frameB: new Uint8Array(vertCount),
+    blendB: new Float32Array(vertCount),
+    follow: new Float32Array(vertCount),
+  };
+  const shIdx = isLeft ? BONE_FRAME_INDEX.leftShoulder : BONE_FRAME_INDEX.rightShoulder;
+  const upperIdx = isLeft ? BONE_FRAME_INDEX.leftUpperArm : BONE_FRAME_INDEX.rightUpperArm;
+  const foreIdx = isLeft ? BONE_FRAME_INDEX.leftForearm : BONE_FRAME_INDEX.rightForearm;
+
+  // Compute reference armhole center & per-column unit radial directions around upper arm
+  const upperDir = elbow.clone().sub(shoulder).normalize();
+  const armholeCenter = new THREE.Vector3();
+  for (const a of opts.armholeLoop) armholeCenter.add(a.pos);
+  armholeCenter.divideScalar(cols);
+
+  // Build stable local arm frame + non-overlapping orthogonal hanging pouch axis for any 3D arm orientation!
+  const buildSegFrame = (dir: THREE.Vector3) => {
+    let front = new THREE.Vector3(0, 0, 1).addScaledVector(dir, -dir.z);
+    if (front.lengthSq() < 0.04) front.set(1, 0, 0).addScaledVector(dir, -dir.x);
+    front.normalize();
+    let down = new THREE.Vector3().crossVectors(front, dir).normalize();
+    if (down.y > 0) down.negate();
+    front.crossVectors(dir, down).normalize();
+    if (front.z < -0.5) front.negate();
+
+    // Orthogonal hanging pouch direction:
+    // - When arm is lifted out/horizontal: pure gravity (-Y) projected orthogonal to arm axis
+    // - When arm hangs straight down by torso: smoothly rotates backward/slightly outward clear of ribcage!
+    // Always strictly perpendicular to arm axis -> ZERO ring overlap / ZERO inverted triangles!
+    const gravPerp = new THREE.Vector3(0, -1, 0).addScaledVector(dir, dir.y);
+    const gravLen = gravPerp.length();
+    if (gravLen > 1e-4) gravPerp.divideScalar(gravLen);
+    else gravPerp.set(sideSign * 0.2, 0, -0.98).normalize();
+
+    const backFlank = new THREE.Vector3(sideSign * 0.22, -0.18, -0.95);
+    backFlank.addScaledVector(dir, -backFlank.dot(dir));
+    if (backFlank.lengthSq() > 1e-5) backFlank.normalize();
+    else backFlank.copy(down);
+
+    const armUpness = THREE.MathUtils.smoothstep(dir.y, -0.82, -0.28);
+    const pouchDir = backFlank.clone().lerp(gravPerp, armUpness);
+    pouchDir.addScaledVector(dir, -pouchDir.dot(dir));
+    if (pouchDir.lengthSq() > 1e-5) pouchDir.normalize();
+    else pouchDir.copy(down);
+
+    const pouchDotFront = pouchDir.dot(front);
+    const pouchDotDown = pouchDir.dot(down);
+
+    return { front, down, pouchDir, pouchDotFront, pouchDotDown };
+  };
+
+  const upperFrame = buildSegFrame(upperDir);
+  const foreDir = wrist.clone().sub(elbow).normalize();
+  const foreFrame = buildSegFrame(foreDir);
+
+  // Determine exact angular parameter phi_c around arm axis for each armhole vertex
+  // so sleeve rows 1..rows align WITHOUT ANY TWIST against row 0!
+  const colPhis: number[] = [];
+  for (let c = 0; c < cols; c++) {
+    const rel = opts.armholeLoop[c].pos.clone().sub(armholeCenter);
+    const fComp = rel.dot(upperFrame.front);
+    const dComp = rel.dot(upperFrame.down);
+    colPhis.push(Math.atan2(dComp, fComp));
+  }
+
+  for (let r = 0; r <= rows; r++) {
+    const v = r / rows; // 0 = armhole seam, 1 = cuff
+    const dist = v * effectiveLen;
+    const isUpper = dist <= upperLen;
+    const segT = isUpper
+      ? dist / Math.max(0.01, upperLen)
+      : (dist - upperLen) / Math.max(0.01, forearmLen);
+
+    const center = isUpper
+      ? shoulder.clone().lerp(elbow, segT)
+      : elbow.clone().lerp(wrist, Math.min(1, segT));
+
+    const frame = isUpper ? upperFrame : foreFrame;
+    const armSkinR = sampleArmRadius(L.cut, dist, upperLen, forearmLen);
+    const elbowBlend = THREE.MathUtils.smoothstep(dist, upperLen - 0.06, upperLen + 0.06);
+
+    for (let c = 0; c < stride; c++) {
+      const u = c / cols;
+      const phi = colPhis[c];
+      const cosP = Math.cos(phi);
+      const sinP = Math.sin(phi);
+      // Convex directional mask [0..1] along orthogonal hanging pouch axis (guarantees zero self-intersection!)
+      const pouchMask = Math.max(0, cosP * frame.pouchDotFront + sinP * frame.pouchDotDown);
+
+      let pt: THREE.Vector3;
+      if (r === 0) {
+        pt = opts.armholeLoop[c].pos.clone();
+      } else {
+        let rad = armSkinR + 0.011;
+        let pouchExt = 0;
+
+        if (opts.style === 'fitted') {
+          const ease = THREE.MathUtils.lerp(0.016, 0.011, v) * opts.fullness;
+          rad = armSkinR + Math.max(0.009, ease);
+          if (opts.lengthRatio > 0.75 && v > 0.88) {
+            rad = Math.max(armSkinR + 0.008, rad * 0.91);
+          }
+        } else if (opts.style === 'wide_straight') {
+          const flare = Math.pow(v, 0.75);
+          rad = armSkinR + THREE.MathUtils.lerp(0.018, 0.088 * opts.fullness, flare);
+          if (pouchMask > 0) {
+            pouchExt = (opts.hangingDrop ?? 0.12) * pouchMask * Math.pow(v, 0.82) * opts.fullness;
+          }
+        } else if (opts.style === 'hanging_rectangular') {
+          rad = armSkinR + THREE.MathUtils.lerp(0.016, 0.032 * opts.fullness, v);
+          if (pouchMask > 0) {
+            const rectEnv = Math.sin(Math.min(1, v * 1.15) * Math.PI * 0.5) * (1 - 0.06 * Math.pow(v, 3));
+            pouchExt = (opts.hangingDrop ?? 0.24) * Math.pow(pouchMask, 0.88) * rectEnv * opts.fullness;
+          }
+        } else if (opts.style === 'bell_curved') {
+          const belly = Math.sin(v * Math.PI * 0.88);
+          rad = armSkinR + THREE.MathUtils.lerp(0.016, 0.062 * opts.fullness, Math.pow(v, 0.85));
+          if (pouchMask > 0) {
+            pouchExt = (opts.hangingDrop ?? 0.16) * pouchMask * (0.2 + 0.92 * belly) * opts.fullness;
+          }
+        } else if (opts.style === 'puff_gigot') {
+          const puff = Math.exp(-Math.pow((v - 0.22) / 0.20, 2)) * 0.072 * opts.fullness;
+          rad = armSkinR + THREE.MathUtils.lerp(0.014, 0.010, v) + puff;
+        } else if (opts.style === 'puffer') {
+          const baffle = Math.pow(Math.abs(Math.sin(v * Math.PI * 6)), 0.75) * 0.016;
+          rad = armSkinR + THREE.MathUtils.lerp(0.022, 0.016, v) * opts.fullness + baffle;
+        }
+
+        const tubePt = center
+          .clone()
+          .addScaledVector(frame.front, cosP * rad)
+          .addScaledVector(frame.down, sinP * rad)
+          .addScaledVector(frame.pouchDir, pouchExt);
+
+        if (r === 1) {
+          const anchor = opts.armholeLoop[c].pos;
+          pt = anchor.clone().lerp(tubePt, 0.58);
+        } else if (r === 2) {
+          const anchor = opts.armholeLoop[c].pos;
+          pt = anchor.clone().lerp(tubePt, 0.86);
+        } else {
+          pt = tubePt;
+        }
+      }
+
+      const vIdx = r * stride + c;
+      positions.push(pt.x, pt.y, pt.z);
+      uvs.push(u, v);
+
+      // Assign incremental pose-delta bone transport (0 force when still; carries sleeves cleanly on 150° swings!)
+      if (r === 0) {
+        sleeveBT.frameA[vIdx] = shIdx;
+        sleeveBT.frameB[vIdx] = upperIdx;
+        sleeveBT.blendB[vIdx] = 0.55;
+        sleeveBT.follow[vIdx] = 0.80;
+      } else {
+        sleeveBT.frameA[vIdx] = upperIdx;
+        sleeveBT.frameB[vIdx] = foreIdx;
+        sleeveBT.blendB[vIdx] = elbowBlend;
+        sleeveBT.follow[vIdx] = r === 1 ? 0.90 : 0.985;
+      }
+
+      if (r === 0) {
+        const target = opts.armholeLoop[c];
+        stitches.push({
+          panelA: opts.id,
+          vertexA: vIdx,
+          panelB: target.panelId,
+          vertexB: target.vIdx,
+          restLen: 0.0008,
+          compliance: 1e-7,
+        });
+      }
+
+      invMasses.push(1.0);
+    }
+  }
+
+  // Ensure outward triangle winding on the closed sleeve cylinder
+  const rCheck = Math.min(3, rows - 1);
+  const a0 = rCheck * stride;
+  const b0 = rCheck * stride + 1;
+  const d0 = (rCheck + 1) * stride;
+  const vA = new THREE.Vector3(positions[a0 * 3], positions[a0 * 3 + 1], positions[a0 * 3 + 2]);
+  const vB = new THREE.Vector3(positions[b0 * 3], positions[b0 * 3 + 1], positions[b0 * 3 + 2]);
+  const vD = new THREE.Vector3(positions[d0 * 3], positions[d0 * 3 + 1], positions[d0 * 3 + 2]);
+  const triN = new THREE.Vector3().crossVectors(vD.clone().sub(vA), vB.clone().sub(vA));
+  const outVec = vA.clone().sub(shoulder.clone().lerp(elbow, (rCheck / rows) * opts.lengthRatio));
+  if (triN.dot(outVec) < 0) {
+    for (let i = 0; i < indices.length; i += 3) {
+      const tmp = indices[i + 1];
+      indices[i + 1] = indices[i + 2];
+      indices[i + 2] = tmp;
+    }
+  }
+
+  return {
+    panel: {
+      id: opts.id,
+      colorSlot: opts.colorSlot,
+      positions,
+      uvs,
+      indices,
+      invMasses,
+      stretchEdges,
+      shearEdges,
+      bendEdges: [],
+      attachments,
+      boneTransport: sleeveBT,
+      weave: opts.weave,
+      pattern: opts.pattern,
+      stiffnessScale: opts.stiffnessScale,
+      windScale: opts.windScale,
+      tailorShrink: opts.style === 'fitted' ? 0.975 : 1.0,
+      layer: opts.layer,
+      skinOffset: Math.max(opts.skinOffset, 0.0088),
+      friction: 0.44,
+    },
+    stitches,
+  };
+}
+
+// ============================================================================
+// CORE BUILDER B: Continuous 4-Panel Bifurcated Tailored Trousers
+//                 (Zero Floating Pipes, Zero Crotch Hole, Real Hip & Knee Folds!)
+// ============================================================================
+
+function buildTailoredTrousers(
+  L: RigLandmarks,
+  colorSlot: ClothPanelSpec['colorSlot'],
+  fit: 'slim' | 'regular' | 'loose',
+  yTop: number,
+  yBottom: number,
+  weave: FabricWeaveType = 'wool',
+  layer = 1,
+): BuiltGarment {
+  const cut = L.cut;
+  const yCrotch = 0.742;
+  const pelvisRows = 9;
+  const legRows = 20;
+  const totalRows = pelvisRows + legRows;
+  const colsHalf = 8; // 16 circumferential columns per leg, 32 around waist/hips!
+
+  const waistEase = fit === 'slim' ? 0.007 : fit === 'loose' ? 0.011 : 0.009;
+  const hipEase = fit === 'slim' ? 0.010 : fit === 'loose' ? 0.022 : 0.015;
+  const thighEase = fit === 'slim' ? 0.012 : fit === 'loose' ? 0.036 : 0.021;
+  const ankleEase = fit === 'slim' ? 0.015 : fit === 'loose' ? 0.056 : 0.028;
+
+  const panels: ClothPanelSpec[] = [];
+  const stitches: SeamStitchSpec[] = [];
+  const topo = createGridTopology(totalRows, colsHalf, false);
+
+  const evalTrouserPoint = (
+    isFront: boolean,
+    side: 'left' | 'right',
+    r: number,
+    cNorm: number,
+  ): { wp: THREE.Vector3; bindY: number } => {
+    const isLeft = side === 'left';
+    const sideSign = isLeft ? 1 : -1;
+    const hipBindX = sideSign * 0.092;
+
+    if (r <= pelvisRows) {
+      const uP = r / pelvisRows;
+      const y = THREE.MathUtils.lerp(yTop, yCrotch, uP);
+
+      const thetaTrunk = isFront
+        ? sideSign * cNorm * (Math.PI * 0.5)
+        : Math.PI - sideSign * cNorm * (Math.PI * 0.5);
+      const surf = sampleTrunkSurface(cut, Math.max(0.77, y), thetaTrunk);
+      const easeP = THREE.MathUtils.lerp(waistEase, hipEase, Math.pow(uP, 0.8));
+      const trunkX = surf.x + surf.nx * easeP;
+      const trunkZ = surf.z + surf.nz * easeP;
+
+      const legR = sampleLegRadius(cut, y) + thighEase;
+      const legAngle = isFront
+        ? sideSign * (cNorm * Math.PI - Math.PI * 0.5)
+        : Math.PI - sideSign * (cNorm * Math.PI - Math.PI * 0.5);
+      const legX = hipBindX + Math.sin(legAngle) * legR;
+      const legZ = Math.cos(legAngle) * legR;
+
+      const bifurT = THREE.MathUtils.smoothstep(uP, 0.42, 1.0);
+      let bx = THREE.MathUtils.lerp(trunkX, legX, bifurT);
+      let bz = THREE.MathUtils.lerp(trunkZ, legZ, bifurT);
+
+      if (cNorm < 0.001) {
+        bx = 0;
+        if (r === pelvisRows) {
+          bz = isFront ? 0.012 : -0.012;
+        }
+      }
+
+      return { wp: bindLegToWorld(L, side, bx, y, bz), bindY: y };
+    }
+
+    const uL = (r - pelvisRows) / legRows;
+    const y = THREE.MathUtils.lerp(yCrotch, yBottom, uL);
+    const legSkinR = sampleLegRadius(cut, y);
+    const ease = THREE.MathUtils.lerp(thighEase, ankleEase, Math.pow(uL, 0.85));
+    const rad = legSkinR + ease;
+
+    const wave = fit === 'loose' ? Math.sin(cNorm * Math.PI * 3 + uL * 2) * 0.004 * uL : 0;
+    const legAngle = isFront
+      ? sideSign * (cNorm * Math.PI - Math.PI * 0.5)
+      : Math.PI - sideSign * (cNorm * Math.PI - Math.PI * 0.5);
+
+    const bx = hipBindX + Math.sin(legAngle) * (rad + wave);
+    const bz = Math.cos(legAngle) * (rad + wave);
+    return { wp: bindLegToWorld(L, side, bx, y, bz), bindY: y };
+  };
+
+  const makeQuarter = (isFront: boolean, side: 'left' | 'right') => {
+    const isLeft = side === 'left';
+    const pos: number[] = [];
+    const uvs: number[] = [];
+    const invMass: number[] = [];
+    const atts: VertexAttachment[] = [];
+    const vertCount = (totalRows + 1) * topo.stride;
+    const legBT: BoneTransportSpec = {
+      frameA: new Uint8Array(vertCount),
+      frameB: new Uint8Array(vertCount),
+      blendB: new Float32Array(vertCount),
+      follow: new Float32Array(vertCount),
+    };
+    const pelvisIdx = BONE_FRAME_INDEX.pelvis;
+    const thighIdx = isLeft ? BONE_FRAME_INDEX.leftThigh : BONE_FRAME_INDEX.rightThigh;
+    const shinIdx = isLeft ? BONE_FRAME_INDEX.leftShin : BONE_FRAME_INDEX.rightShin;
+    const legFollowBase = fit === 'loose' ? 0.86 : 0.96;
+
+    for (let r = 0; r <= totalRows; r++) {
+      const v = r / totalRows;
+      for (let c = 0; c <= colsHalf; c++) {
+        const cNorm =
+          (isFront && isLeft) || (!isFront && !isLeft)
+            ? c / colsHalf
+            : 1 - c / colsHalf;
+
+        const { wp, bindY } = evalTrouserPoint(isFront, side, r, cNorm);
+        const vIdx = r * topo.stride + c;
+        pos.push(wp.x, wp.y, wp.z);
+        uvs.push(c / colsHalf, v);
+
+        if (r === 0) {
+          atts.push({
+            vertexIndex: vIdx,
+            frameA: 'pelvis',
+            offsetA: worldToBoneLocal(wp, L.pelvis, L.pelvisQuat),
+            strength: 1.0,
+          });
+          invMass.push(0);
+          legBT.frameA[vIdx] = pelvisIdx;
+          legBT.frameB[vIdx] = pelvisIdx;
+          legBT.blendB[vIdx] = 0;
+          legBT.follow[vIdx] = 0;
+        } else {
+          invMass.push(1.0);
+          if (bindY >= 0.78) {
+            const tThigh = 1 - THREE.MathUtils.smoothstep(bindY, 0.78, 0.89);
+            legBT.frameA[vIdx] = pelvisIdx;
+            legBT.frameB[vIdx] = thighIdx;
+            legBT.blendB[vIdx] = tThigh;
+            legBT.follow[vIdx] = 0.74;
+          } else if (bindY >= 0.40) {
+            const tShin = 1 - THREE.MathUtils.smoothstep(bindY, 0.40, 0.52);
+            legBT.frameA[vIdx] = thighIdx;
+            legBT.frameB[vIdx] = shinIdx;
+            legBT.blendB[vIdx] = tShin;
+            legBT.follow[vIdx] = legFollowBase;
+          } else {
+            legBT.frameA[vIdx] = shinIdx;
+            legBT.frameB[vIdx] = shinIdx;
+            legBT.blendB[vIdx] = 0;
+            const hemRelax = fit === 'loose' ? THREE.MathUtils.smoothstep(0.24 - bindY, 0, 0.18) * 0.12 : 0;
+            legBT.follow[vIdx] = legFollowBase - hemRelax;
+          }
+        }
+      }
+    }
+
+    const id = `trouser_${isFront ? 'front' : 'back'}_${side}`;
+    panels.push({
+      id,
+      colorSlot,
+      positions: pos,
+      uvs,
+      indices: topo.indices,
+      invMasses: invMass,
+      stretchEdges: topo.stretchEdges,
+      shearEdges: topo.shearEdges,
+      bendEdges: [],
+      attachments: atts,
+      boneTransport: legBT,
+      weave,
+      stiffnessScale: fit === 'loose' ? 0.72 : 1.05,
+      windScale: fit === 'loose' ? 1.15 : 0.75,
+      tailorShrink: fit === 'slim' ? 0.965 : 0.985,
+      layer,
+      skinOffset: layer === 0 ? 0.0055 : 0.0088,
+      friction: 0.42,
+    });
+    return id;
+  };
+
+  const fL = makeQuarter(true, 'left');
+  const fR = makeQuarter(true, 'right');
+  const bL = makeQuarter(false, 'left');
+  const bR = makeQuarter(false, 'right');
+
+  const vAt = (r: number, c: number) => r * topo.stride + c;
+
+  // 1. Outer Left Side Seam (full length: waist -> ankle): fL(c=colsHalf) <-> bL(c=0)
+  // 2. Outer Right Side Seam (full length: waist -> ankle): fR(c=0) <-> bR(c=colsHalf)
+  for (let r = 0; r <= totalRows; r++) {
+    stitches.push({ panelA: fL, vertexA: vAt(r, colsHalf), panelB: bL, vertexB: vAt(r, 0), restLen: 0.001, compliance: 1e-7 });
+    stitches.push({ panelA: fR, vertexA: vAt(r, 0), panelB: bR, vertexB: vAt(r, colsHalf), restLen: 0.001, compliance: 1e-7 });
+  }
+
+  // 3. Center-Front Fly Seam (r=0..pelvisRows): fL(c=0) <-> fR(c=colsHalf)
+  // 4. Center-Back Seat Seam (r=0..pelvisRows): bL(c=colsHalf) <-> bR(c=0)
+  for (let r = 0; r <= pelvisRows; r++) {
+    stitches.push({ panelA: fL, vertexA: vAt(r, 0), panelB: fR, vertexB: vAt(r, colsHalf), restLen: 0.001, compliance: 1e-7 });
+    stitches.push({ panelA: bL, vertexA: vAt(r, colsHalf), panelB: bR, vertexB: vAt(r, 0), restLen: 0.001, compliance: 1e-7 });
+  }
+
+  // 5. Left & Right Leg Inseams (r=pelvisRows..totalRows): fL(c=0) <-> bL(c=colsHalf), fR(c=colsHalf) <-> bR(c=0)
+  for (let r = pelvisRows; r <= totalRows; r++) {
+    stitches.push({ panelA: fL, vertexA: vAt(r, 0), panelB: bL, vertexB: vAt(r, colsHalf), restLen: 0.001, compliance: 1e-7 });
+    stitches.push({ panelA: fR, vertexA: vAt(r, colsHalf), panelB: bR, vertexB: vAt(r, 0), restLen: 0.001, compliance: 1e-7 });
+  }
+
+  return { panels, stitches, extraColliders: () => [] };
+}
+
+// ============================================================================
+// CORE BUILDER C: Contoured Anatomical Skirt & Tube Builder (with Dihedral Pleats!)
+// ============================================================================
+
+interface ContouredTubeOptions {
   id: string;
   colorSlot: ClothPanelSpec['colorSlot'];
   rows: number;
@@ -156,9 +1530,8 @@ interface TubePanelOptions {
   angleEnd?: number;
   yTop: number;
   yBottom: number;
-  /** Return [rx, rz, yOffset, zBias] for normalized v (0=top, 1=bottom) and angle theta */
-  profile: (v: number, theta: number) => [number, number, number?, number?];
-  /** Pin/tether rule per (r, c, v, theta, worldPos) -> attachment or null */
+  /** Return [easeX, easeZ, yOffset, zBias] relative to exact body surface (or absolute radial flare below pelvis!) */
+  easeProfile: (v: number, theta: number, y: number) => [number, number, number?, number?];
   attachRule?: (
     r: number,
     c: number,
@@ -167,105 +1540,70 @@ interface TubePanelOptions {
     worldPos: THREE.Vector3,
     vertexIndex: number,
   ) => VertexAttachment | null;
-  pinTopRow?: boolean;
-  colorSlotFn?: (r: number, c: number, v: number, theta: number) => ClothPanelSpec['colorSlot'];
   weave?: FabricWeaveType;
   pattern?: PatternKey;
   stiffnessScale?: number;
   windScale?: number;
+  preservePleatAngles?: number;
+  tailorShrink?: number;
+  layer?: number;
+  skinOffset?: number;
   ignoreColliderTags?: string[];
 }
 
-/** Auto-stitch the first row (top ring / armhole) of panelB to nearest vertices on panelA within maxDist */
-function stitchTopRingToPanel(
-  panelA: ClothPanelSpec,
-  panelB: ClothPanelSpec,
-  topRingCount: number,
-  maxDist = 0.085,
-): SeamStitchSpec[] {
-  const stitches: SeamStitchSpec[] = [];
-  const nA = panelA.positions.length / 3;
-  const maxDistSq = maxDist * maxDist;
-
-  for (let vb = 0; vb < topRingCount; vb++) {
-    const bx = panelB.positions[vb * 3];
-    const by = panelB.positions[vb * 3 + 1];
-    const bz = panelB.positions[vb * 3 + 2];
-
-    let bestVa = -1;
-    let bestD2 = maxDistSq;
-    for (let va = 0; va < nA; va++) {
-      const dx = panelA.positions[va * 3] - bx;
-      const dy = panelA.positions[va * 3 + 1] - by;
-      const dz = panelA.positions[va * 3 + 2] - bz;
-      const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < bestD2) {
-        bestD2 = d2;
-        bestVa = va;
-      }
-    }
-    if (bestVa >= 0) {
-      stitches.push({
-        panelA: panelA.id,
-        vertexA: bestVa,
-        panelB: panelB.id,
-        vertexB: vb,
-        restLen: Math.max(0.008, Math.sqrt(bestD2) * 0.92),
-      });
-    }
-  }
-  return stitches;
-}
-
-function buildTubePanel(L: RigLandmarks, opts: TubePanelOptions): ClothPanelSpec {
-  // Automatically upgrade resolution for silky-smooth, fine-grained studio cloth folds!
-  const rows = Math.round(opts.rows * 1.35);
-  const cols = Math.round(opts.cols * 1.45);
-  const { closedU } = opts;
-  const { indices, stretchEdges, bendEdges, stride } = createGridTopology(rows, cols, closedU);
+function buildContouredTube(L: RigLandmarks, opts: ContouredTubeOptions): ClothPanelSpec {
+  const { rows, cols, closedU } = opts;
+  const { indices, stretchEdges, shearEdges, stride } = createGridTopology(rows, cols, closedU);
 
   const positions: number[] = [];
   const uvs: number[] = [];
   const invMasses: number[] = [];
   const attachments: VertexAttachment[] = [];
-  const vertexColorSlots: Array<ClothPanelSpec['colorSlot']> | undefined = opts.colorSlotFn ? [] : undefined;
+  const vertCount = (rows + 1) * stride;
+  const tubeBT: BoneTransportSpec = {
+    frameA: new Uint8Array(vertCount),
+    frameB: new Uint8Array(vertCount),
+    blendB: new Float32Array(vertCount),
+    follow: new Float32Array(vertCount),
+  };
+  const anchorIdx = opts.yTop > 1.10 ? BONE_FRAME_INDEX.torso : BONE_FRAME_INDEX.pelvis;
 
   const aStart = opts.angleStart ?? -Math.PI;
   const aEnd = opts.angleEnd ?? Math.PI;
+  const cut = L.cut;
 
   for (let r = 0; r <= rows; r++) {
     const v = r / rows;
     const baseY = THREE.MathUtils.lerp(opts.yTop, opts.yBottom, v);
+    const yokeFollow = THREE.MathUtils.clamp(1 - v / 0.45, 0, 1) * 0.35;
 
     for (let c = 0; c < stride; c++) {
-      const u = closedU ? c / cols : c / cols;
+      const u = c / cols;
       const theta = closedU ? u * Math.PI * 2 : THREE.MathUtils.lerp(aStart, aEnd, u);
-      const [rxRaw, rzRaw, yOff = 0, zBias = 0] = opts.profile(v, theta);
-      // Subtle organic multi-harmonic drape seed so gravity buckles into natural cloth folds (never blocky facets!)
-      const organicSeed =
-        r > 1
-          ? (Math.sin(theta * 7 + v * 4.2) * 0.0022 + Math.cos(theta * 13 - v * 2.8) * 0.0014) *
-            Math.min(1, v * 2.2)
-          : 0;
-      const p = sampleTorsoPoint(L, baseY + yOff, theta, rxRaw + organicSeed, rzRaw + organicSeed, zBias);
+      const prof = opts.easeProfile(v, theta, baseY);
+      const easeX = prof[0];
+      const easeZ = prof[1];
+      const yOff = prof[2] ?? 0;
+      const zBias = prof[3] ?? 0;
+      const y = baseY + yOff;
 
+      // Conform upper part directly to EXACT trunk/waist/hip anatomy; flare smoothly below hips!
+      const refY = Math.max(0.84, Math.min(1.405, y));
+      const surf = sampleTrunkSurface(cut, refY, theta);
+      const bx = surf.x + surf.nx * easeX;
+      const bz = surf.z + surf.nz * easeZ + zBias;
+
+      const wp = bindTorsoToWorld(L, bx, y, bz);
       const vIdx = r * stride + c;
-      positions.push(p.x, p.y, p.z);
+      positions.push(wp.x, wp.y, wp.z);
       uvs.push(u, v);
-      if (vertexColorSlots && opts.colorSlotFn) {
-        vertexColorSlots.push(opts.colorSlotFn(r, c, v, theta));
-      }
 
-      // Scale r/c back to logical range for any attachRule expecting original row/col indices
-      const origR = Math.round((r / rows) * opts.rows);
-      const origC = Math.round((c / Math.max(1, stride - 1)) * opts.cols);
-      let att: VertexAttachment | null = null;
-      if (opts.attachRule) {
-        att = opts.attachRule(r === 0 ? 0 : r === rows ? opts.rows : origR, c === 0 ? 0 : c === stride - 1 ? opts.cols : origC, v, theta, p, vIdx);
-      } else if (opts.pinTopRow && r === 0) {
-        att = makeShoulderBlendedAttachment(vIdx, p, L, 1.0);
-      }
+      tubeBT.frameA[vIdx] = anchorIdx;
+      tubeBT.frameB[vIdx] = BONE_FRAME_INDEX.pelvis;
+      tubeBT.blendB[vIdx] = opts.yTop > 1.10 ? THREE.MathUtils.smoothstep(v, 0.08, 0.35) : 0;
+      tubeBT.follow[vIdx] = yokeFollow;
 
+      const att = opts.attachRule ? opts.attachRule(r, c, v, theta, wp, vIdx) : null;
       if (att) {
         attachments.push(att);
         invMasses.push(att.strength >= 0.99 ? 0 : 1.0);
@@ -283,210 +1621,19 @@ function buildTubePanel(L: RigLandmarks, opts: TubePanelOptions): ClothPanelSpec
     indices,
     invMasses,
     stretchEdges,
-    bendEdges,
+    shearEdges,
+    bendEdges: [],
     attachments,
-    vertexColorSlots,
-    weave: opts.weave,
+    boneTransport: tubeBT,
+    weave: opts.weave ?? 'cotton',
     pattern: opts.pattern,
     stiffnessScale: opts.stiffnessScale ?? 1.0,
-    windScale: opts.windScale ?? 1.0,
+    windScale: opts.windScale ?? 1.1,
+    preservePleatAngles: opts.preservePleatAngles ?? 0,
+    tailorShrink: opts.tailorShrink ?? 1.0,
+    layer: opts.layer ?? 1,
+    skinOffset: opts.skinOffset,
     ignoreColliderTags: opts.ignoreColliderTags,
-  };
-}
-
-type SleeveStyle =
-  | 'fitted'
-  | 'wide_straight'
-  | 'hanging_rectangular'
-  | 'bell_curved'
-  | 'puff_gigot'
-  | 'puffer';
-
-interface SleeveOptions {
-  id: string;
-  side: 'left' | 'right';
-  colorSlot: ClothPanelSpec['colorSlot'];
-  style: SleeveStyle;
-  lengthRatio: number; // 0.35 (short) .. 1.0 (full wrist)
-  fullness: number;    // 0.7 .. 1.5
-  hangingDrop?: number; // extra vertical drop in meters for Kimono/Yukata/Hanfu/Nhật Bình
-  colorSlotFn?: (v: number) => ClothPanelSpec['colorSlot'];
-  weave?: FabricWeaveType;
-  pattern?: PatternKey;
-  stiffnessScale?: number;
-  windScale?: number;
-  cuffBandRatio?: number;
-}
-
-function buildSleevePanel(L: RigLandmarks, opts: SleeveOptions): ClothPanelSpec {
-  const isLeft = opts.side === 'left';
-  const sideSign = isLeft ? 1 : -1;
-  const shoulder = isLeft ? L.leftShoulder : L.rightShoulder;
-  const elbow = isLeft ? L.leftElbow : L.rightElbow;
-  const wrist = isLeft ? L.leftWrist : L.rightWrist;
-  const upperFrame: BoneFrameId = isLeft ? 'leftUpperArm' : 'rightUpperArm';
-  const forearmFrame: BoneFrameId = isLeft ? 'leftForearm' : 'rightForearm';
-  const upperQuat = isLeft ? L.leftUpperArmQuat : L.rightUpperArmQuat;
-  const forearmQuat = isLeft ? L.leftForearmQuat : L.rightForearmQuat;
-
-  const rows = opts.style === 'hanging_rectangular' || opts.style === 'bell_curved' ? 20 : 18;
-  const cols = opts.style === 'hanging_rectangular' ? 26 : 24;
-  const { indices, stretchEdges, bendEdges, stride } = createGridTopology(rows, cols, true);
-
-  const positions: number[] = [];
-  const uvs: number[] = [];
-  const invMasses: number[] = [];
-  const attachments: VertexAttachment[] = [];
-  const vertexColorSlots: Array<ClothPanelSpec['colorSlot']> | undefined = opts.colorSlotFn ? [] : undefined;
-
-  const totalArmLen = shoulder.distanceTo(elbow) + elbow.distanceTo(wrist);
-  const upperLen = shoulder.distanceTo(elbow);
-  const effectiveLen = totalArmLen * opts.lengthRatio;
-
-  for (let r = 0; r <= rows; r++) {
-    const v = r / rows; // 0 at shoulder, 1 at cuff
-    const dist = v * effectiveLen;
-    const isUpper = dist <= upperLen;
-    const segT = isUpper ? dist / Math.max(0.01, upperLen) : (dist - upperLen) / Math.max(0.01, totalArmLen - upperLen);
-
-    const center = isUpper
-      ? shoulder.clone().lerp(elbow, segT)
-      : elbow.clone().lerp(wrist, Math.min(1, segT));
-
-    const segDir = isUpper
-      ? elbow.clone().sub(shoulder).normalize()
-      : wrist.clone().sub(elbow).normalize();
-
-    // Construct stable orthonormal frame around arm segment
-    const worldUp = new THREE.Vector3(0, 1, 0);
-    let sideAxis = new THREE.Vector3().crossVectors(segDir, worldUp);
-    if (sideAxis.lengthSq() < 0.01) {
-      sideAxis.set(0, 0, 1);
-    } else {
-      sideAxis.normalize();
-    }
-    const downAxis = new THREE.Vector3().crossVectors(sideAxis, segDir).normalize();
-    // Ensure downAxis points roughly downward (-Y)
-    if (downAxis.y > 0) downAxis.negate();
-
-    for (let c = 0; c < stride; c++) {
-      const u = c / cols;
-      const phi = u * Math.PI * 2; // 0 = front/side, PI/2 = down, PI = back, 3PI/2 = top ridge
-      const cosP = Math.cos(phi);
-      const sinP = Math.sin(phi); // +1 is downward pouch, -1 is top arm ridge
-
-      let baseR = THREE.MathUtils.lerp(0.076, 0.056, v) * opts.fullness;
-      let dropY = 0;
-
-      if (opts.style === 'fitted') {
-        // Generous clearance over dense upperArm (0.058) and forearm (0.046) colliders so arms NEVER poke through!
-        baseR = Math.max(0.056, THREE.MathUtils.lerp(0.074, 0.056, v) * opts.fullness);
-      } else if (opts.style === 'wide_straight') {
-        // Nhật Bình wide ceremonial sleeve: generous rectangular bell expansion
-        baseR = THREE.MathUtils.lerp(0.092, 0.148, Math.pow(v, 0.72)) * opts.fullness;
-        if (sinP > 0) {
-          dropY = (opts.hangingDrop ?? 0.14) * sinP * (0.35 + 0.65 * v) * opts.fullness;
-        }
-      } else if (opts.style === 'hanging_rectangular') {
-        // Kimono Furisode / Yukata Tamoto: hangs dramatically straight down below the arm!
-        baseR = THREE.MathUtils.lerp(0.078, 0.072, v) * (0.85 + 0.15 * opts.fullness);
-        if (sinP > 0) {
-          // Rectangular envelope hanging downward with slight fullness along the whole sleeve
-          const rectProfile = Math.sin(Math.min(1, v * 1.15) * Math.PI * 0.5) * (1 - 0.08 * Math.pow(v, 3));
-          dropY = (opts.hangingDrop ?? 0.36) * Math.pow(sinP, 0.85) * rectProfile * opts.fullness;
-        }
-      } else if (opts.style === 'bell_curved') {
-        // Hanbok Baerae / Hanfu Guangxiu: graceful curved belly hanging below mid-to-cuff!
-        const bellyCurve = Math.sin(v * Math.PI * 0.85);
-        baseR = THREE.MathUtils.lerp(0.074, 0.125, v) * opts.fullness;
-        if (sinP > 0) {
-          dropY = (opts.hangingDrop ?? 0.28) * sinP * (0.25 + 0.95 * bellyCurve) * opts.fullness;
-        }
-      } else if (opts.style === 'puff_gigot') {
-        // Victorian leg-of-mutton puff sleeve: huge dramatic puff at upper arm (v=0..0.48), fitted lower forearm!
-        const puff = Math.exp(-Math.pow((v - 0.22) / 0.22, 2)) * 0.095 * opts.fullness;
-        baseR = THREE.MathUtils.lerp(0.068, 0.036, v) + puff;
-      } else if (opts.style === 'puffer') {
-        // Down jacket quilted horizontal ribs
-        const baffle = Math.abs(Math.sin(v * Math.PI * 5)) * 0.022;
-        baseR = THREE.MathUtils.lerp(0.082, 0.064, v) * opts.fullness + baffle;
-      }
-
-      const pt = center
-        .clone()
-        .addScaledVector(sideAxis, cosP * baseR)
-        .addScaledVector(downAxis, sinP * baseR);
-      pt.y -= dropY;
-
-      // Keep shoulder cap tucked cleanly into the torso armscye seam!
-      if (r === 0) {
-        pt.x += -sideSign * 0.022;
-      } else if (r === 1) {
-        pt.x += -sideSign * 0.010;
-      }
-
-      const vIdx = r * stride + c;
-      positions.push(pt.x, pt.y, pt.z);
-      uvs.push(u, v);
-      if (vertexColorSlots && opts.colorSlotFn) {
-        vertexColorSlots.push(opts.colorSlotFn(v));
-      }
-
-      const frame = isUpper ? upperFrame : forearmFrame;
-      const framePos = isUpper ? shoulder : elbow;
-      const frameQuat = isUpper ? upperQuat : forearmQuat;
-
-      if (r === 0) {
-        // Anchor armhole ring smoothly to Shoulder Position so shrugging/protracting lifts the sleeve!
-        const off = worldToBoneLocal(pt, shoulder, L.torsoQuat);
-        attachments.push({
-          vertexIndex: vIdx,
-          frameA: isLeft ? 'leftShoulder' : 'rightShoulder',
-          offsetA: off,
-          strength: 0.92,
-        });
-        invMasses.push(0.35);
-      } else if (sinP < -0.58) {
-        // Gentle top-seam support along arm so lower cloth hangs & bunches freely at elbow!
-        const off = worldToBoneLocal(pt, framePos, frameQuat);
-        attachments.push({
-          vertexIndex: vIdx,
-          frameA: frame,
-          offsetA: off,
-          strength: opts.style === 'fitted' || opts.style === 'puff_gigot' ? 0.32 : 0.48,
-        });
-        invMasses.push(1.0);
-      } else if (opts.style === 'puffer' || (opts.style === 'puff_gigot' && v > 0.62)) {
-        const off = worldToBoneLocal(pt, framePos, frameQuat);
-        attachments.push({
-          vertexIndex: vIdx,
-          frameA: frame,
-          offsetA: off,
-          strength: 0.14,
-        });
-        invMasses.push(1.0);
-      } else {
-        invMasses.push(1.0);
-      }
-    }
-  }
-
-  return {
-    id: opts.id,
-    colorSlot: opts.colorSlot,
-    positions,
-    uvs,
-    indices,
-    invMasses,
-    stretchEdges,
-    bendEdges,
-    attachments,
-    vertexColorSlots,
-    weave: opts.weave,
-    pattern: opts.pattern,
-    stiffnessScale: opts.stiffnessScale ?? 1.0,
-    windScale: opts.windScale ?? 1.15,
-    ignoreColliderTags: [isLeft ? 'leftClavicle' : 'rightClavicle'],
   };
 }
 
@@ -502,10 +1649,11 @@ function buildRibbonPanel(
   anchorPos: THREE.Vector3,
   pinIndices: number[],
   windScale = 2.0,
+  layer = 2,
 ): ClothPanelSpec {
   const rows = pointsAlongLength.length - 1;
   const cols = 3;
-  const { indices, stretchEdges, bendEdges, stride } = createGridTopology(rows, cols, false);
+  const { indices, stretchEdges, shearEdges, stride } = createGridTopology(rows, cols, false);
 
   const positions: number[] = [];
   const uvs: number[] = [];
@@ -551,123 +1699,19 @@ function buildRibbonPanel(
     indices,
     invMasses,
     stretchEdges,
-    bendEdges,
+    shearEdges,
+    bendEdges: [],
     attachments,
+    weave: 'silk',
     stiffnessScale: 0.45,
     windScale,
+    layer,
+    skinOffset: 0.010,
   };
 }
 
-/** Build flowing wide trousers (Áo Dài inner silk trousers, Modern Wide Trousers) */
-function buildTrousersPanels(
-  L: RigLandmarks,
-  colorSlot: ClothPanelSpec['colorSlot'],
-  fit: 'slim' | 'regular' | 'loose',
-  yTop: number,
-  yBottom: number,
-): ClothPanelSpec[] {
-  const fitScale = fit === 'slim' ? 0.88 : fit === 'loose' ? 1.38 : 1.1;
-  const panels: ClothPanelSpec[] = [];
-
-  // Waistband / Hip yoke
-  panels.push(
-    buildTubePanel(L, {
-      id: 'trousers_pelvis',
-      colorSlot,
-      rows: 6,
-      cols: 28,
-      closedU: true,
-      yTop,
-      yBottom: L.pelvis.y - 0.07,
-      profile: (v) => {
-        const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.02, L.hipRadiusX + 0.025 * fitScale, v);
-        const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.02, L.hipRadiusZ + 0.025 * fitScale, v);
-        return [rx, rz];
-      },
-      attachRule: (r, _c, _v, _t, p, idx) =>
-        r === 0
-          ? {
-              vertexIndex: idx,
-              frameA: 'pelvis',
-              offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-              strength: 1.0,
-            }
-          : null,
-      stiffnessScale: 1.1,
-      windScale: 0.5,
-    }),
-  );
-
-  // Left & Right Pant Legs
-  const sides: Array<{ side: 'left' | 'right'; hip: THREE.Vector3; knee: THREE.Vector3; ankle: THREE.Vector3; frame: BoneFrameId; quat: THREE.Quaternion }> = [
-    { side: 'left', hip: L.leftHip, knee: L.leftKnee, ankle: L.leftAnkle, frame: 'leftThigh', quat: L.leftThighQuat },
-    { side: 'right', hip: L.rightHip, knee: L.rightKnee, ankle: L.rightAnkle, frame: 'rightThigh', quat: L.rightThighQuat },
-  ];
-
-  for (const s of sides) {
-    const rows = 16;
-    const cols = 16;
-    const { indices, stretchEdges, bendEdges, stride } = createGridTopology(rows, cols, true);
-    const positions: number[] = [];
-    const uvs: number[] = [];
-    const invMasses: number[] = [];
-    const attachments: VertexAttachment[] = [];
-
-    for (let r = 0; r <= rows; r++) {
-      const v = r / rows;
-      const y = THREE.MathUtils.lerp(L.pelvis.y - 0.04, yBottom, v);
-      const legCenter = v < 0.5
-        ? s.hip.clone().lerp(s.knee, v * 2)
-        : s.knee.clone().lerp(s.ankle, (v - 0.5) * 2);
-      legCenter.y = y;
-
-      const rad = THREE.MathUtils.lerp(0.095, 0.088 * fitScale, v) * (0.9 + 0.15 * fitScale);
-      for (let c = 0; c < stride; c++) {
-        const u = c / cols;
-        const th = u * Math.PI * 2;
-        const pt = new THREE.Vector3(
-          legCenter.x + Math.sin(th) * rad,
-          y,
-          legCenter.z + Math.cos(th) * rad,
-        );
-        const vIdx = r * stride + c;
-        positions.push(pt.x, pt.y, pt.z);
-        uvs.push(u, v);
-
-        if (r === 0) {
-          attachments.push({
-            vertexIndex: vIdx,
-            frameA: 'pelvis',
-            offsetA: worldToBoneLocal(pt, L.pelvis, L.pelvisQuat),
-            strength: 1.0,
-          });
-          invMasses.push(0);
-        } else {
-          invMasses.push(1.0);
-        }
-      }
-    }
-
-    panels.push({
-      id: `trouser_${s.side}`,
-      colorSlot,
-      positions,
-      uvs,
-      indices,
-      invMasses,
-      stretchEdges,
-      bendEdges,
-      attachments,
-      stiffnessScale: 0.9,
-      windScale: 1.0,
-    });
-  }
-
-  return panels;
-}
-
 // ============================================================================
-// Master Garment Builder Dispatch (All 15 Garments!)
+// Master Garment Builder Dispatch (All 25 Garments!)
 // ============================================================================
 
 export function buildGarment(
@@ -675,134 +1719,85 @@ export function buildGarment(
   L: RigLandmarks,
   options: GarmentOptions,
 ): BuiltGarment {
-  let built: BuiltGarment;
   switch (id) {
     case 'nhat_binh':
-      built = buildNhatBinh(L, options, true);
-      break;
+      return buildNhatBinh(L, options, true);
     case 'nhat_binh_top':
-      built = buildNhatBinh(L, options, false);
-      break;
+      return buildNhatBinh(L, options, false);
     case 'ao_dai':
-      built = buildAoDai(L, options, true);
-      break;
+      return buildAoDai(L, options, true);
     case 'ao_dai_top':
-      built = buildAoDai(L, options, false);
-      break;
+      return buildAoDai(L, options, false);
     case 'yukata':
-      built = buildYukata(L, options);
-      break;
+      return buildJapaneseRobe(L, options, 'yukata');
     case 'kimono':
-      built = buildKimono(L, options);
-      break;
+      return buildJapaneseRobe(L, options, 'kimono');
     case 'haori':
-      built = buildHaori(L, options);
-      break;
+      return buildHaori(L, options);
     case 'hanbok':
-      built = buildHanbok(L, options, true, true);
-      break;
+      return buildHanbok(L, options, true, true);
     case 'hanbok_jeogori':
-      built = buildHanbok(L, options, true, false);
-      break;
+      return buildHanbok(L, options, true, false);
     case 'hanbok_chima':
-      built = buildHanbok(L, options, false, true);
-      break;
+      return buildHanbok(L, options, false, true);
     case 'hanfu':
-      built = buildHanfu(L, options, true, true);
-      break;
+      return buildHanfu(L, options, true, true);
     case 'hanfu_top':
-      built = buildHanfu(L, options, true, false);
-      break;
+      return buildHanfu(L, options, true, false);
     case 'hanfu_mamianqun':
-      built = buildMamianqun(L, options);
-      break;
+      return buildMamianqun(L, options);
     case 'hakama':
-      built = buildHakama(L, options);
-      break;
+      return buildHakama(L, options);
     case 'ao_dai_trousers':
-      built = { panels: buildTrousersPanels(L, 'primary', options.fit, L.waist.y + 0.01, 0.06), extraColliders: () => [] };
-      break;
+      return buildTailoredTrousers(L, 'primary', options.fit, 1.04, 0.055, 'silk', 1);
     case 'victorian':
-      built = buildVictorianDress(L, options, true, true);
-      break;
+      return buildVictorianDress(L, options, true, true);
     case 'victorian_bodice':
-      built = buildVictorianDress(L, options, true, false);
-      break;
+      return buildVictorianDress(L, options, true, false);
     case 'victorian_skirt':
-      built = buildVictorianDress(L, options, false, true);
-      break;
+      return buildVictorianDress(L, options, false, true);
     case 'grecian':
-      built = buildGrecianChiton(L, options);
-      break;
+      return buildGrecianChiton(L, options);
     case 'cloak':
-      built = buildShoulderCloak(L, options);
-      break;
+      return buildShoulderCloak(L, options);
     case 'shirt':
-      built = buildModernShirt(L, options);
-      break;
+      return buildModernShirt(L, options);
     case 'coat':
-      built = buildTrenchCoat(L, options);
-      break;
+      return buildTrenchCoat(L, options);
     case 'down_jacket':
-      built = buildDownJacket(L, options);
-      break;
+      return buildDownJacket(L, options);
     case 'pleated_skirt':
-      built = buildPleatedSkirt(L, options);
-      break;
+      return buildPleatedSkirt(L, options);
     case 'long_skirt':
-      built = buildLongSkirt(L, options);
-      break;
+      return buildLongSkirt(L, options);
     case 'trousers':
-      built = buildWideTrousers(L, options);
-      break;
+      return buildWideTrousers(L, options);
   }
-
-  // Auto-stitch sleeve armholes cleanly onto the main bodice/robe panel so raising arms or shrugging
-  // shoulders pulls diagonal tension folds naturally across the chest and shoulders!
-  const stitches: SeamStitchSpec[] = built.stitches ? [...built.stitches] : [];
-  const bodyPanel = built.panels.find(
-    (p) =>
-      p.id.includes('outer_robe') ||
-      p.id.includes('bodice') ||
-      p.id.includes('body') ||
-      p.id.includes('jeogori') ||
-      p.id.includes('blouse'),
-  );
-  if (bodyPanel) {
-    for (const p of built.panels) {
-      if (p.id.includes('sleeve')) {
-        stitches.push(...stitchTopRingToPanel(bodyPanel, p, 24, 0.095));
-      }
-    }
-  }
-  built.stitches = stitches;
-  return built;
 }
 
 // ============================================================================
-// 1. NHẬT BÌNH (Vietnamese Nguyễn Dynasty Royal Robe — Crisp UV Brocade & Ngũ Sắc!)
+// 1. NHẬT BÌNH (Vietnamese Nguyễn Dynasty Royal Robe — Tailored Shoulders & Ngũ Sắc!)
 // ============================================================================
 function buildNhatBinh(L: RigLandmarks, options: GarmentOptions, includeInnerSkirt = true): BuiltGarment {
   const panels: ClothPanelSpec[] = [];
+  const stitches: SeamStitchSpec[] = [];
   const robeBottom = THREE.MathUtils.lerp(0.66, 0.16, (options.skirtLength - 30) / 70);
-  const full = options.sleeveFullness;
 
   if (includeInnerSkirt) {
     panels.push(
-      buildTubePanel(L, {
+      buildContouredTube(L, {
         id: 'nhat_binh_inner_skirt',
         colorSlot: 'secondary',
         weave: 'silk',
-        rows: 16,
-        cols: 28,
+        rows: 18,
+        cols: 36,
         closedU: true,
-        yTop: L.waist.y + 0.03,
+        yTop: 1.06,
         yBottom: 0.10,
-        profile: (v, theta) => {
-          const pleat = Math.sin(theta * 14) * 0.006 * v;
-          const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.028, 0.22, v) + pleat;
-          const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.028, 0.19, v) + pleat;
-          return [rx, rz];
+        easeProfile: (v, theta) => {
+          const pleat = Math.sin(theta * 14) * 0.005 * v;
+          const flare = THREE.MathUtils.lerp(0.007, 0.055, Math.pow(v, 0.9));
+          return [flare + pleat, flare * 0.85 + pleat];
         },
         attachRule: (r, _c, _v, _t, p, idx) =>
           r === 0
@@ -813,253 +1808,115 @@ function buildNhatBinh(L: RigLandmarks, options: GarmentOptions, includeInnerSki
                 strength: 1.0,
               }
             : null,
-        stiffnessScale: 0.9,
+        stiffnessScale: 0.85,
         windScale: 0.75,
+        layer: 0,
+        skinOffset: 0.0045,
       }),
     );
   }
 
-  // Outer Nhật Bình Royal Robe using razor-sharp 512x512 UV-mapped brocade collar & border!
-  panels.push(
-    buildTubePanel(L, {
-      id: 'nhat_binh_outer_robe',
-      colorSlot: 'primary',
-      weave: 'brocade',
-      pattern: options.showAccessory ? 'nhat_binh_robe' : 'plain',
-      rows: 22,
-      cols: 36,
-      closedU: false,
-      angleStart: 0.13,
-      angleEnd: Math.PI * 2 - 0.13,
-      yTop: L.neckBase.y - 0.004,
-      yBottom: robeBottom,
-      profile: (v, theta) => {
-        const frontDist = Math.min(Math.abs(theta), Math.abs(theta - Math.PI * 2));
-        const neckDrop = v < 0.15 && frontDist < 0.60 ? (1 - v / 0.15) * -0.048 : 0;
-        const baseRx = THREE.MathUtils.lerp(L.chestRadiusX + 0.062, 0.36, Math.pow(v, 0.82));
-        const baseRz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.062, 0.31, Math.pow(v, 0.82));
-        const brocadeWave = Math.sin(theta * 10) * 0.011 * v;
-        return [baseRx + brocadeWave, baseRz + brocadeWave, neckDrop];
-      },
-      attachRule: (r, _c, v, theta, p, idx) => {
-        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        if (r === 1) return makeShoulderBlendedAttachment(idx, p, L, 0.55);
-        const frontDist = Math.min(Math.abs(theta), Math.abs(theta - Math.PI * 2));
-        if (v > 0.12 && v < 0.28 && frontDist < 0.28) {
-          return {
-            vertexIndex: idx,
-            frameA: 'torso',
-            offsetA: worldToBoneLocal(p, L.chest, L.torsoQuat),
-            strength: 0.5,
-          };
-        }
-        return null;
-      },
-      stiffnessScale: 1.25,
-      windScale: 0.95,
-    }),
-  );
-
-  // Wide Ceremonial Sleeves with razor-sharp UV-mapped Ngũ Sắc 5-color brocade cuffs!
-  panels.push(
-    buildSleevePanel(L, {
-      id: 'nhat_binh_sleeve_l',
-      side: 'left',
-      colorSlot: 'primary',
-      weave: 'brocade',
-      pattern: options.showAccessory ? 'nhat_binh_sleeve' : 'plain',
+  const robe = buildTailoredTop(L, {
+    idPrefix: 'nhat_binh',
+    colorSlot: 'primary',
+    weave: 'brocade',
+    bodyPattern: options.showAccessory ? 'nhat_binh_robe' : 'plain',
+    sleevePattern: options.showAccessory ? 'nhat_binh_sleeve' : 'plain',
+    yBottom: robeBottom,
+    armpitY: 1.19,
+    splitFront: 'open',
+    openFrontGap: 0.024,
+    chestEase: 0.018,
+    waistEase: 0.032,
+    hipEase: 0.038,
+    hemFlareX: 0.11,
+    hemFlareZ: 0.095,
+    frontNeckDrop: 0.058,
+    backNeckDrop: 0.010,
+    rectangularNeck: true,
+    sleeves: {
       style: 'wide_straight',
-      lengthRatio: 0.96,
-      fullness: full * 1.06,
-      hangingDrop: 0.18,
+      lengthRatio: 0.94,
+      fullness: options.sleeveFullness * 1.02,
+      hangingDrop: 0.14,
       stiffnessScale: 1.15,
       windScale: 1.15,
-    }),
-    buildSleevePanel(L, {
-      id: 'nhat_binh_sleeve_r',
-      side: 'right',
-      colorSlot: 'primary',
-      weave: 'brocade',
-      pattern: options.showAccessory ? 'nhat_binh_sleeve' : 'plain',
-      style: 'wide_straight',
-      lengthRatio: 0.96,
-      fullness: full * 1.06,
-      hangingDrop: 0.18,
-      stiffnessScale: 1.15,
-      windScale: 1.15,
-    }),
-  );
+    },
+    stiffnessScale: 1.2,
+    windScale: 0.95,
+    tailorShrink: 0.985,
+    layer: 1,
+    skinOffset: includeInnerSkirt ? 0.009 : 0.006,
+  });
 
-  return {
-    panels,
-    extraColliders: () => [],
-  };
+  panels.push(...robe.panels);
+  stitches.push(...robe.stitches);
+  return { panels, stitches, extraColliders: () => [] };
 }
 
 // ============================================================================
-// 2. ÁO DÀI (Vietnamese Fitted Raglan Tunic, Split Tà & Flowing Silk Trousers)
+// 2. ÁO DÀI (Form-Fitting Continuous Raglan Tunic, Seamless Split Tà & Flowing Trousers!)
 // ============================================================================
 function buildAoDai(L: RigLandmarks, options: GarmentOptions, includeTrousers = true): BuiltGarment {
   const panels: ClothPanelSpec[] = [];
-  const fitEase = options.fit === 'slim' ? 0.036 : options.fit === 'loose' ? 0.058 : 0.044;
-  const panelBottom = THREE.MathUtils.lerp(0.55, 0.14, (options.skirtLength - 30) / 70);
+  const stitches: SeamStitchSpec[] = [];
+  const panelBottom = THREE.MathUtils.lerp(0.54, 0.14, (options.skirtLength - 30) / 70);
+
+  const easeChest = options.fit === 'slim' ? 0.009 : options.fit === 'loose' ? 0.022 : 0.014;
+  const easeWaist = options.fit === 'slim' ? 0.009 : options.fit === 'loose' ? 0.028 : 0.015;
+  const easeHip = options.fit === 'slim' ? 0.016 : options.fit === 'loose' ? 0.032 : 0.022;
 
   if (includeTrousers && options.showAccessory) {
-    panels.push(...buildTrousersPanels(L, 'secondary', 'regular', L.waist.y - 0.01, 0.06));
+    const tr = buildTailoredTrousers(L, 'secondary', 'loose', 1.04, 0.055, 'silk', 0);
+    panels.push(...tr.panels);
+    if (tr.stitches) stitches.push(...tr.stitches);
   }
 
-  panels.push(
-    buildTubePanel(L, {
-      id: 'ao_dai_bodice',
-      colorSlot: 'primary',
-      weave: 'silk',
-      rows: 14,
-      cols: 32,
-      closedU: true,
-      yTop: L.neckBase.y + (options.collarStyle === 'traditional' ? 0.044 : -0.008),
-      yBottom: L.waist.y - 0.02,
-      profile: (v) => {
-        if (v < 0.14 && options.collarStyle === 'traditional') {
-          return [0.068, 0.068];
-        }
-        const bodyV = THREE.MathUtils.clamp((v - 0.12) / 0.88, 0, 1);
-        const bustCurve = Math.sin(bodyV * Math.PI) * 0.018;
-        const rx = THREE.MathUtils.lerp(L.chestRadiusX + fitEase + 0.008, L.waistRadiusX + fitEase, bodyV) + bustCurve * 0.4;
-        const rz = THREE.MathUtils.lerp(L.chestRadiusZ + fitEase + 0.018, L.waistRadiusZ + fitEase, bodyV) + bustCurve;
-        return [rx, rz];
-      },
-      attachRule: (r, _c, v, _t, p, idx) => {
-        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        if (v < 0.26) return makeShoulderBlendedAttachment(idx, p, L, 0.72);
-        if (r === 14) {
-          return {
-            vertexIndex: idx,
-            frameA: 'pelvis',
-            offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-            strength: 0.72,
-          };
-        }
-        return {
-          vertexIndex: idx,
-          frameA: 'torso',
-          offsetA: worldToBoneLocal(p, L.chest, L.torsoQuat),
-          strength: 0.2,
-        };
-      },
-      stiffnessScale: 0.9,
-      windScale: 0.5,
-    }),
-  );
-
-  panels.push(
-    buildTubePanel(L, {
-      id: 'ao_dai_ta_front',
-      colorSlot: 'primary',
-      weave: 'silk',
-      rows: 20,
-      cols: 16,
-      closedU: false,
-      angleStart: -Math.PI * 0.43,
-      angleEnd: Math.PI * 0.43,
-      yTop: L.waist.y - 0.01,
-      yBottom: panelBottom,
-      profile: (v, theta) => {
-        const rx = THREE.MathUtils.lerp(L.waistRadiusX + fitEase + 0.022, 0.26, Math.pow(v, 0.82));
-        const rz = THREE.MathUtils.lerp(L.waistRadiusZ + fitEase + 0.030, 0.21, Math.pow(v, 0.82));
-        const wave = Math.sin(theta * 5) * 0.007 * v;
-        return [rx + wave, rz + wave, 0, 0.028];
-      },
-      attachRule: (r, _c, _v, _t, p, idx) =>
-        r === 0
-          ? {
-              vertexIndex: idx,
-              frameA: 'pelvis',
-              offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-              strength: 1.0,
-            }
-          : null,
-      stiffnessScale: 0.58,
-      windScale: 1.85,
-    }),
-  );
-
-  panels.push(
-    buildTubePanel(L, {
-      id: 'ao_dai_ta_back',
-      colorSlot: 'primary',
-      weave: 'silk',
-      rows: 20,
-      cols: 16,
-      closedU: false,
-      angleStart: Math.PI * 0.57,
-      angleEnd: Math.PI * 1.43,
-      yTop: L.waist.y - 0.01,
-      yBottom: panelBottom,
-      profile: (v, theta) => {
-        const rx = THREE.MathUtils.lerp(L.waistRadiusX + fitEase + 0.022, 0.26, Math.pow(v, 0.82));
-        const rz = THREE.MathUtils.lerp(L.waistRadiusZ + fitEase + 0.030, 0.21, Math.pow(v, 0.82));
-        const wave = Math.sin(theta * 5) * 0.007 * v;
-        return [rx + wave, rz + wave, 0, -0.028];
-      },
-      attachRule: (r, _c, _v, _t, p, idx) =>
-        r === 0
-          ? {
-              vertexIndex: idx,
-              frameA: 'pelvis',
-              offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-              strength: 1.0,
-            }
-          : null,
-      stiffnessScale: 0.58,
-      windScale: 1.85,
-    }),
-  );
-
-  const sleeveStyle: SleeveStyle = options.sleeveFullness > 1.12 ? 'bell_curved' : 'fitted';
-  panels.push(
-    buildSleevePanel(L, {
-      id: 'ao_dai_sleeve_l',
-      side: 'left',
-      colorSlot: 'primary',
-      weave: 'silk',
+  const sleeveStyle: SleeveStyle = options.sleeveFullness > 1.14 ? 'bell_curved' : 'fitted';
+  const tunic = buildTailoredTop(L, {
+    idPrefix: 'ao_dai',
+    colorSlot: 'primary',
+    weave: 'silk',
+    yBottom: panelBottom,
+    armpitY: 1.22,
+    splitFront: 'closed',
+    // Iconic Vietnamese Áo Dài high side slits! Continuous front & back tà split cleanly at waist!
+    sideSlitY: 1.05,
+    chestEase: easeChest,
+    waistEase: easeWaist,
+    hipEase: easeHip,
+    hemFlareX: 0.055,
+    hemFlareZ: 0.038,
+    frontNeckDrop: options.collarStyle === 'traditional' ? 0.014 : 0.048,
+    backNeckDrop: 0.008,
+    collar:
+      options.collarStyle === 'traditional'
+        ? { type: 'mandarin', colorSlot: 'primary', weave: 'silk', height: 0.036 }
+        : undefined,
+    sleeves: {
       style: sleeveStyle,
       lengthRatio: 0.96,
-      fullness: Math.max(1.0, options.sleeveFullness),
+      fullness: options.sleeveFullness * 0.92,
       hangingDrop: 0.07,
       stiffnessScale: 0.8,
       windScale: 1.0,
-    }),
-    buildSleevePanel(L, {
-      id: 'ao_dai_sleeve_r',
-      side: 'right',
-      colorSlot: 'primary',
-      weave: 'silk',
-      style: sleeveStyle,
-      lengthRatio: 0.96,
-      fullness: Math.max(1.0, options.sleeveFullness),
-      hangingDrop: 0.07,
-      stiffnessScale: 0.8,
-      windScale: 1.0,
-    }),
-  );
+    },
+    bodyRows: 24,
+    stiffnessScale: 0.72,
+    windScale: 1.55,
+    tailorShrink: options.fit === 'slim' ? 0.955 : 0.975,
+    layer: 1,
+    skinOffset: includeTrousers && options.showAccessory ? 0.0095 : 0.0055,
+  });
 
-  return { panels, extraColliders: () => [] };
+  panels.push(...tunic.panels);
+  stitches.push(...tunic.stitches);
+  return { panels, stitches, extraColliders: () => [] };
 }
 
 // ============================================================================
-// 3. YUKATA (Japanese Summer Cotton Robe + Hanhaba Obi)
+// 3 & 4. YUKATA & KIMONO (Cross-Wrapped Migi-Mae, Clean Eri Collar, Cinched Obi & Hanging Sleeves!)
 // ============================================================================
-function buildYukata(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  return buildJapaneseRobe(L, options, 'yukata');
-}
-
-// ============================================================================
-// 4. KIMONO (Formal Furisode Silk Robe + Fukuro Obi + Sweeping Sleeves)
-// ============================================================================
-function buildKimono(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  return buildJapaneseRobe(L, options, 'kimono');
-}
-
 function buildJapaneseRobe(
   L: RigLandmarks,
   options: GarmentOptions,
@@ -1067,127 +1924,90 @@ function buildJapaneseRobe(
 ): BuiltGarment {
   const isKimono = variant === 'kimono';
   const panels: ClothPanelSpec[] = [];
+  const stitches: SeamStitchSpec[] = [];
   const hemY = isKimono
-    ? THREE.MathUtils.lerp(0.45, 0.07, (options.skirtLength - 30) / 70)
+    ? THREE.MathUtils.lerp(0.45, 0.08, (options.skirtLength - 30) / 70)
     : 0.14;
 
-  // Main straight-wrapped kimono/yukata body (with cinch at the Obi waist!)
-  panels.push(
-    buildTubePanel(L, {
-      id: `${variant}_body`,
-      colorSlot: 'primary',
-      rows: 24,
-      cols: 32,
-      closedU: true,
-      yTop: L.neckBase.y - 0.01,
-      yBottom: hemY,
-      profile: (v, theta) => {
-        const y = THREE.MathUtils.lerp(L.neckBase.y - 0.01, hemY, v);
-        // Classic Y-collar neckline dip at front center
-        const frontAngle = Math.abs(Math.atan2(Math.sin(theta), Math.cos(theta)));
-        const vNeck = v < 0.18 && frontAngle < 0.55 ? -(1 - v / 0.18) * (0.55 - frontAngle) * 0.22 : 0;
-
-        // Cinched waist at obi (y ~ 0.98..1.12), slight ohashori blouse fold just above obi, clean cylindrical taper below
-        let rx = L.chestRadiusX + 0.042;
-        let rz = L.chestRadiusZ + 0.042;
-        if (y > 1.09) {
-          // Upper chest & ohashori blouson
-          rx = L.chestRadiusX + 0.048;
-          rz = L.chestRadiusZ + 0.046;
-        } else if (y > 0.95) {
-          // Under obi cinch
-          rx = L.waistRadiusX + 0.028;
-          rz = L.waistRadiusZ + 0.028;
-        } else {
-          // Long straight wrap skirt (slightly narrower wrap for Kimono elegance)
-          const skirtT = THREE.MathUtils.clamp((0.95 - y) / Math.max(0.1, 0.95 - hemY), 0, 1);
-          rx = THREE.MathUtils.lerp(L.hipRadiusX + 0.032, isKimono ? 0.215 : 0.205, skirtT);
-          rz = THREE.MathUtils.lerp(L.hipRadiusZ + 0.032, isKimono ? 0.185 : 0.175, skirtT);
-        }
-        // Subtle front wrap overlap ridge at theta ~ 0.25
-        const overlapBump = Math.exp(-Math.pow((frontAngle - 0.28) / 0.16, 2)) * 0.014;
-        return [rx + overlapBump, rz + overlapBump, vNeck];
-      },
-      attachRule: (r, _c, v, _t, p, idx) => {
-        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        if (r === 1) return makeShoulderBlendedAttachment(idx, p, L, 0.6);
-        // Obi waist anchor rows keep the kimono cinched crisply around the waist
-        const y = THREE.MathUtils.lerp(L.neckBase.y - 0.01, hemY, v);
-        if (y >= 0.96 && y <= 1.10) {
-          return {
-            vertexIndex: idx,
-            frameA: 'pelvis',
-            offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-            strength: 0.72,
-          };
-        }
-        return null;
-      },
-      stiffnessScale: isKimono ? 1.05 : 1.25,
-      windScale: isKimono ? 0.85 : 0.95,
-    }),
-  );
-
-  // Layered Y-Collar (Eri / Kasane-eri)
-  panels.push(
-    buildTubePanel(L, {
-      id: `${variant}_collar`,
+  const robe = buildTailoredTop(L, {
+    idPrefix: variant,
+    colorSlot: 'primary',
+    weave: isKimono ? 'silk' : 'cotton',
+    yBottom: hemY,
+    armpitY: 1.20,
+    splitFront: 'wrap',
+    wrapOverlap: 0.24,
+    chestEase: 0.016,
+    waistEase: 0.018,
+    hipEase: 0.016,
+    hemFlareX: 0.012, // Authentic straight slender Japanese kimono column!
+    hemFlareZ: 0.010,
+    frontNeckDrop: 0.078,
+    backNeckDrop: 0.022,
+    waistBeltY: 1.03,
+    waistBeltStrength: 0.45,
+    collar: {
+      type: 'kimono_eri',
       colorSlot: 'secondary',
-      rows: 5,
-      cols: 22,
-      closedU: false,
-      angleStart: -Math.PI * 0.88,
-      angleEnd: Math.PI * 0.88,
-      yTop: L.neckBase.y + 0.02,
-      yBottom: L.chest.y - 0.08,
-      profile: (v, theta) => {
-        const absT = Math.abs(theta);
-        const yDrop = absT < 0.85 ? -(0.85 - absT) * 0.16 * (0.4 + 0.6 * v) : 0.04;
-        const rx = THREE.MathUtils.lerp(0.082, L.chestRadiusX + 0.048, Math.min(1, absT / 1.4));
-        const rz = THREE.MathUtils.lerp(0.095, L.chestRadiusZ + 0.056, Math.min(1, absT / 1.4));
-        return [rx, rz, yDrop];
-      },
-      attachRule: (r, _c, _v, _t, p, idx) =>
-        makeShoulderBlendedAttachment(idx, p, L, r <= 1 ? 0.95 : 0.45),
-      stiffnessScale: 1.6,
-      windScale: 0.2,
-    }),
-  );
+      weave: 'silk',
+    },
+    sleeves: {
+      style: 'hanging_rectangular',
+      lengthRatio: isKimono ? 0.90 : 0.78,
+      fullness: options.sleeveFullness,
+      hangingDrop: isKimono ? 0.24 : 0.16,
+      stiffnessScale: isKimono ? 0.75 : 1.05,
+      windScale: isKimono ? 1.55 : 1.15,
+    },
+    bodyRows: 24,
+    stiffnessScale: isKimono ? 0.92 : 1.15,
+    windScale: isKimono ? 0.85 : 0.9,
+    tailorShrink: 0.975,
+    layer: 1,
+    skinOffset: 0.0064,
+  });
+  panels.push(...robe.panels);
+  stitches.push(...robe.stitches);
 
-  // Wide Obi Sash (Fukuro Obi for Kimono, Hanhaba Obi for Yukata)
+  // Structured Obi Sash + Physics Back Tails
   if (options.showAccessory) {
-    const obiTop = isKimono ? L.waist.y + 0.11 : L.waist.y + 0.075;
-    const obiBot = isKimono ? L.waist.y - 0.10 : L.waist.y - 0.065;
+    const obiTop = isKimono ? 1.135 : 1.105;
+    const obiBot = isKimono ? 0.945 : 0.975;
     panels.push(
-      buildTubePanel(L, {
+      buildContouredTube(L, {
         id: `${variant}_obi`,
         colorSlot: 'accent',
-        rows: 6,
-        cols: 28,
+        weave: 'brocade',
+        rows: 5,
+        cols: 32,
         closedU: true,
         yTop: obiTop,
         yBottom: obiBot,
-        profile: () => [L.waistRadiusX + 0.048, L.waistRadiusZ + 0.048],
+        easeProfile: () => [0.020, 0.020],
         attachRule: (_r, _c, _v, _t, p, idx) => ({
           vertexIndex: idx,
           frameA: 'pelvis',
           offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-          strength: 0.92,
+          strength: 0.88,
         }),
         stiffnessScale: 2.2,
-        windScale: 0.1,
+        windScale: 0.08,
+        layer: 2,
+        skinOffset: 0.014,
       }),
     );
 
-    // Back Obi Bow / Taiko Knot tails (physics-draped!)
-    const backCenter = L.waist.clone().add(new THREE.Vector3(0, 0.02, -(L.waistRadiusZ + 0.065)));
-    const tailLen = isKimono ? 0.34 : 0.24;
+    const backSurf = sampleTrunkSurface(L.cut, 1.02, Math.PI);
+    const backCenter = bindTorsoToWorld(L, 0, 1.02, backSurf.z - 0.038);
+    const tailLen = isKimono ? 0.32 : 0.22;
     for (const dir of [-1, 1]) {
       const pts: THREE.Vector3[] = [];
       for (let i = 0; i <= 7; i++) {
         const t = i / 7;
         pts.push(
-          backCenter.clone().add(new THREE.Vector3(dir * (0.04 + t * 0.065), -t * tailLen, -0.025 - Math.sin(t * Math.PI) * 0.03)),
+          backCenter
+            .clone()
+            .add(new THREE.Vector3(dir * (0.036 + t * 0.05), -t * tailLen, -0.022 - Math.sin(t * Math.PI) * 0.02)),
         );
       }
       panels.push(
@@ -1196,57 +2016,32 @@ function buildJapaneseRobe(
           `${variant}_obi_tail_${dir > 0 ? 'l' : 'r'}`,
           'accent',
           pts,
-          isKimono ? 0.12 : 0.095,
+          isKimono ? 0.11 : 0.085,
           'pelvis',
           L.pelvisQuat,
           L.pelvis,
           [0, 1],
-          0.95,
+          0.9,
+          2,
         ),
       );
     }
   }
 
-  // Hanging Rectangular Sleeves (Dramatic Furisode for Kimono, crisp Tamoto for Yukata)
-  const sleeveDrop = isKimono ? 0.44 : 0.23;
-  panels.push(
-    buildSleevePanel(L, {
-      id: `${variant}_sleeve_l`,
-      side: 'left',
-      colorSlot: 'primary',
-      style: 'hanging_rectangular',
-      lengthRatio: isKimono ? 0.92 : 0.78,
-      fullness: options.sleeveFullness,
-      hangingDrop: sleeveDrop,
-      stiffnessScale: isKimono ? 0.85 : 1.15,
-      windScale: isKimono ? 1.65 : 1.2,
-    }),
-    buildSleevePanel(L, {
-      id: `${variant}_sleeve_r`,
-      side: 'right',
-      colorSlot: 'primary',
-      style: 'hanging_rectangular',
-      lengthRatio: isKimono ? 0.92 : 0.78,
-      fullness: options.sleeveFullness,
-      hangingDrop: sleeveDrop,
-      stiffnessScale: isKimono ? 0.85 : 1.15,
-      windScale: isKimono ? 1.65 : 1.2,
-    }),
-  );
-
-  // Rigid Obi bow pillow & obijime cord on back
+  // Sculpted back obi bow pillow & obijime cord
   const rigidMeshes: BuiltGarment['rigidMeshes'] = options.showAccessory
     ? (Lm, pal) => {
         const g = new THREE.Group();
-        const obiMat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.7 });
-        const trimMat = new THREE.MeshStandardMaterial({ color: pal.trim, roughness: 0.6 });
+        const obiMat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.72 });
+        const trimMat = new THREE.MeshStandardMaterial({ color: pal.trim, roughness: 0.58 });
+        const backS = sampleTrunkSurface(Lm.cut, 1.03, Math.PI);
 
         const bow = new THREE.Mesh(
-          new THREE.BoxGeometry(isKimono ? 0.22 : 0.19, isKimono ? 0.20 : 0.11, 0.075),
+          new THREE.BoxGeometry(isKimono ? 0.20 : 0.17, isKimono ? 0.18 : 0.10, 0.055),
           obiMat,
         );
         bow.userData.colorSlot = 'accent';
-        const localBack = new THREE.Vector3(0, 0.13, -(Lm.waistRadiusZ + 0.078))
+        const localBack = new THREE.Vector3(0, 0.14, backS.z - 0.044)
           .applyQuaternion(Lm.pelvisQuat)
           .add(Lm.pelvis);
         bow.position.copy(localBack);
@@ -1254,14 +2049,13 @@ function buildJapaneseRobe(
         bow.castShadow = true;
         g.add(bow);
 
-        // Obijime thin waist cord around obi center
         const cord = new THREE.Mesh(
-          new THREE.TorusGeometry(Lm.waistRadiusX + 0.052, 0.008, 10, 32),
+          new THREE.TorusGeometry(Lm.waistRadiusX + 0.024, 0.006, 10, 32),
           trimMat,
         );
         cord.userData.colorSlot = 'trim';
         cord.rotation.x = Math.PI / 2;
-        cord.scale.set(1, (Lm.waistRadiusZ + 0.052) / (Lm.waistRadiusX + 0.052), 1);
+        cord.scale.set(1, (Lm.waistRadiusZ + 0.024) / (Lm.waistRadiusX + 0.024), 1);
         const cordPos = new THREE.Vector3(0, 0.14, 0).applyQuaternion(Lm.pelvisQuat).add(Lm.pelvis);
         cord.position.copy(cordPos);
         g.add(cord);
@@ -1270,15 +2064,11 @@ function buildJapaneseRobe(
       }
     : undefined;
 
-  return {
-    panels,
-    extraColliders: () => [],
-    rigidMeshes,
-  };
+  return { panels, stitches, extraColliders: () => [], rigidMeshes };
 }
 
 // ============================================================================
-// 5. HANBOK (Korean Cropped Jeogori, Curved Baerae Sleeves, Goreum & Dome Chima)
+// 5. HANBOK (Cropped Tailored Jeogori, Curved Baerae Sleeves, Goreum & Graceful Dome Chima)
 // ============================================================================
 function buildHanbok(
   L: RigLandmarks,
@@ -1287,26 +2077,28 @@ function buildHanbok(
   includeBottom = true,
 ): BuiltGarment {
   const panels: ClothPanelSpec[] = [];
+  const stitches: SeamStitchSpec[] = [];
   const vol = options.skirtVolume;
-  const skirtBottom = THREE.MathUtils.lerp(0.46, 0.07, (options.skirtLength - 30) / 70);
+  const skirtBottom = THREE.MathUtils.lerp(0.46, 0.08, (options.skirtLength - 30) / 70);
 
   if (includeBottom) {
     panels.push(
-      buildTubePanel(L, {
+      buildContouredTube(L, {
         id: 'hanbok_chima',
         colorSlot: 'primary',
         weave: 'silk',
         rows: 22,
-        cols: 40,
+        cols: 52,
         closedU: true,
-        yTop: L.chest.y - 0.07,
+        yTop: 1.155,
         yBottom: skirtBottom,
-        profile: (v, theta) => {
-          const dome = Math.pow(Math.sin(v * Math.PI * 0.56), 0.72);
-          const pleat = Math.sin(theta * 24) * (0.012 + 0.014 * v);
-          const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.032, 0.44 * vol, dome) + pleat;
-          const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.036, 0.41 * vol, dome) + pleat;
-          return [rx, rz];
+        easeProfile: (v, theta) => {
+          // Contoured high empire waist below bust expanding gracefully into pleated silk bell!
+          const bell = Math.pow(Math.sin(v * Math.PI * 0.52), 0.78);
+          const pleat = Math.sin(theta * 24) * (0.006 + 0.015 * v);
+          const easeX = THREE.MathUtils.lerp(0.012, 0.24 * vol, bell) + pleat;
+          const easeZ = THREE.MathUtils.lerp(0.014, 0.22 * vol, bell) + pleat;
+          return [easeX, easeZ];
         },
         attachRule: (r, _c, _v, _t, p, idx) =>
           r === 0
@@ -1317,100 +2109,64 @@ function buildHanbok(
                 strength: 1.0,
               }
             : null,
-        stiffnessScale: 1.15,
-        windScale: 1.25,
+        stiffnessScale: 1.05,
+        windScale: 1.2,
+        preservePleatAngles: 0.42,
+        layer: 0,
+        skinOffset: 0.0055,
       }),
     );
   }
 
   if (includeTop) {
     const topSlot: ClothPanelSpec['colorSlot'] = includeBottom ? 'secondary' : 'primary';
-    panels.push(
-      buildTubePanel(L, {
-        id: 'hanbok_jeogori',
-        colorSlot: topSlot,
-        weave: 'silk',
-        rows: 10,
-        cols: 28,
-        closedU: true,
-        yTop: L.neckBase.y - 0.005,
-        yBottom: L.chest.y - 0.095,
-        profile: (v, theta) => {
-          const frontAngle = Math.abs(Math.atan2(Math.sin(theta), Math.cos(theta)));
-          const yNeck = v < 0.35 && frontAngle < 0.52 ? -(1 - v / 0.35) * (0.52 - frontAngle) * 0.14 : 0;
-          const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.048, L.chestRadiusX + 0.062, v);
-          const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.050, L.chestRadiusZ + 0.064, v);
-          return [rx, rz, yNeck];
-        },
-        attachRule: (r, _c, _v, _t, p, idx) => {
-          if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-          if (r <= 2) return makeShoulderBlendedAttachment(idx, p, L, 0.55);
-          return null;
-        },
-        stiffnessScale: 1.2,
-        windScale: 0.7,
-      }),
-    );
-
-    panels.push(
-      buildTubePanel(L, {
-        id: 'hanbok_dongjeong',
+    const jeogori = buildTailoredTop(L, {
+      idPrefix: 'hanbok',
+      colorSlot: topSlot,
+      weave: 'silk',
+      yBottom: 1.145,
+      armpitY: 1.21,
+      splitFront: 'wrap',
+      wrapOverlap: 0.22,
+      chestEase: 0.016,
+      waistEase: 0.018,
+      hipEase: 0.018,
+      frontNeckDrop: 0.068,
+      backNeckDrop: 0.014,
+      collar: {
+        type: 'hanbok_dongjeong',
         colorSlot: 'trim',
         weave: 'cotton',
-        rows: 3,
-        cols: 20,
-        closedU: false,
-        angleStart: -Math.PI * 0.72,
-        angleEnd: Math.PI * 0.72,
-        yTop: L.neckBase.y + 0.015,
-        yBottom: L.neckBase.y - 0.055,
-        profile: (_v, theta) => {
-          const frontDrop = Math.cos(theta) > 0.4 ? -(Math.cos(theta) - 0.4) * 0.08 : 0;
-          return [0.088, 0.096, frontDrop];
-        },
-        attachRule: (_r, _c, _v, _t, p, idx) => makeShoulderBlendedAttachment(idx, p, L, 0.95),
-        stiffnessScale: 2.0,
-        windScale: 0.1,
-      }),
-    );
-
-    panels.push(
-      buildSleevePanel(L, {
-        id: 'hanbok_sleeve_l',
-        side: 'left',
-        colorSlot: topSlot,
-        weave: 'silk',
+      },
+      sleeves: {
         style: 'bell_curved',
         lengthRatio: 0.94,
-        fullness: options.sleeveFullness * 0.98,
-        hangingDrop: 0.12,
-        stiffnessScale: 1.1,
+        fullness: options.sleeveFullness * 0.94,
+        hangingDrop: 0.10,
+        stiffnessScale: 1.05,
         windScale: 1.0,
-      }),
-      buildSleevePanel(L, {
-        id: 'hanbok_sleeve_r',
-        side: 'right',
-        colorSlot: topSlot,
-        weave: 'silk',
-        style: 'bell_curved',
-        lengthRatio: 0.94,
-        fullness: options.sleeveFullness * 0.98,
-        hangingDrop: 0.12,
-        stiffnessScale: 1.1,
-        windScale: 1.0,
-      }),
-    );
+      },
+      bodyRows: 8,
+      stiffnessScale: 1.1,
+      windScale: 0.7,
+      layer: 1,
+      skinOffset: includeBottom ? 0.0095 : 0.0058,
+      ignoreColliderTags: ['sokchima_dome'],
+    });
+    panels.push(...jeogori.panels);
+    stitches.push(...jeogori.stitches);
 
     if (options.showAccessory) {
-      const tieOrigin = L.chest.clone().add(new THREE.Vector3(-0.045, -0.055, L.chestRadiusZ + 0.072));
+      const frontSurf = sampleTrunkSurface(L.cut, 1.18, -0.35);
+      const tieOrigin = bindTorsoToWorld(L, frontSurf.x, 1.18, frontSurf.z + 0.025);
       for (const [idx, len, xDrift] of [
-        [0, 0.46, -0.03],
-        [1, 0.36, 0.025],
+        [0, 0.44, -0.028],
+        [1, 0.34, 0.022],
       ] as const) {
         const pts: THREE.Vector3[] = [];
         for (let i = 0; i <= 10; i++) {
           const t = i / 10;
-          pts.push(tieOrigin.clone().add(new THREE.Vector3(xDrift * t, -len * t, 0.025 + t * 0.06)));
+          pts.push(tieOrigin.clone().add(new THREE.Vector3(xDrift * t, -len * t, 0.018 + t * 0.055)));
         }
         panels.push(
           buildRibbonPanel(
@@ -1418,26 +2174,28 @@ function buildHanbok(
             `hanbok_goreum_${idx}`,
             'accent',
             pts,
-            0.048,
+            0.042,
             'torso',
             L.torsoQuat,
             L.chest,
             [0],
-            2.2,
+            2.1,
+            2,
           ),
         );
       }
     }
   }
 
+  // Subtle lower petticoat support BELOW waist (never bloats chest or hits sleeves!)
   const extraColliders = (Lm: RigLandmarks): BodyCollider[] =>
     includeBottom
       ? [
           {
             type: 'ellipsoid',
-            a: Lm.pelvis.clone().add(new THREE.Vector3(0, -0.26, 0)),
-            r: 0.52 * vol,
-            radii: new THREE.Vector3(0.36 * vol, 0.50, 0.34 * vol),
+            a: Lm.pelvis.clone().add(new THREE.Vector3(0, -0.34, 0)),
+            r: 0.40 * vol,
+            radii: new THREE.Vector3(0.27 * vol, 0.42, 0.25 * vol),
             quat: Lm.pelvisQuat.clone(),
             invQuat: Lm.pelvisQuat.clone().invert(),
             tag: 'sokchima_dome',
@@ -1445,7 +2203,7 @@ function buildHanbok(
         ]
       : [];
 
-  return { panels, extraColliders };
+  return { panels, stitches, extraColliders };
 }
 
 // ============================================================================
@@ -1458,26 +2216,26 @@ function buildHanfu(
   includeBottom = true,
 ): BuiltGarment {
   const panels: ClothPanelSpec[] = [];
-  const skirtBottom = THREE.MathUtils.lerp(0.45, 0.06, (options.skirtLength - 30) / 70);
+  const stitches: SeamStitchSpec[] = [];
+  const skirtBottom = THREE.MathUtils.lerp(0.45, 0.07, (options.skirtLength - 30) / 70);
   const vol = options.skirtVolume;
 
   if (includeBottom) {
     panels.push(
-      buildTubePanel(L, {
+      buildContouredTube(L, {
         id: 'hanfu_skirt',
         colorSlot: 'primary',
         weave: 'silk',
         pattern: 'hanfu_hem',
         rows: 22,
-        cols: 38,
+        cols: 52,
         closedU: true,
-        yTop: L.chest.y - 0.09,
+        yTop: 1.14,
         yBottom: skirtBottom,
-        profile: (v, theta) => {
-          const pleat = Math.sin(theta * 20) * (0.01 + 0.016 * v);
-          const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.036, 0.36 * vol, Math.pow(v, 0.85)) + pleat;
-          const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.038, 0.32 * vol, Math.pow(v, 0.85)) + pleat;
-          return [rx, rz];
+        easeProfile: (v, theta) => {
+          const pleat = Math.sin(theta * 22) * (0.006 + 0.015 * v);
+          const flare = THREE.MathUtils.lerp(0.012, 0.19 * vol, Math.pow(v, 0.88));
+          return [flare + pleat, flare * 0.88 + pleat];
         },
         attachRule: (r, _c, _v, _t, p, idx) =>
           r === 0
@@ -1488,22 +2246,25 @@ function buildHanfu(
                 strength: 1.0,
               }
             : null,
-        stiffnessScale: 0.65,
-        windScale: 1.55,
+        stiffnessScale: 0.68,
+        windScale: 1.45,
+        preservePleatAngles: 0.45,
+        layer: 1,
+        skinOffset: 0.0065,
       }),
     );
 
     panels.push(
-      buildTubePanel(L, {
+      buildContouredTube(L, {
         id: 'hanfu_sash',
         colorSlot: 'accent',
         weave: 'silk',
         rows: 3,
-        cols: 26,
+        cols: 32,
         closedU: true,
-        yTop: L.chest.y - 0.08,
-        yBottom: L.chest.y - 0.135,
-        profile: () => [L.waistRadiusX + 0.048, L.waistRadiusZ + 0.048],
+        yTop: 1.155,
+        yBottom: 1.105,
+        easeProfile: () => [0.018, 0.018],
         attachRule: (_r, _c, _v, _t, p, idx) => ({
           vertexIndex: idx,
           frameA: 'torso',
@@ -1511,16 +2272,19 @@ function buildHanfu(
           strength: 0.9,
         }),
         stiffnessScale: 1.5,
-        windScale: 0.2,
+        windScale: 0.15,
+        layer: 2,
+        skinOffset: 0.012,
       }),
     );
 
-    const sashOrigin = L.chest.clone().add(new THREE.Vector3(0, -0.11, L.waistRadiusZ + 0.056));
+    const fSurf = sampleTrunkSurface(L.cut, 1.12, 0);
+    const sashOrigin = bindTorsoToWorld(L, 0, 1.12, fSurf.z + 0.026);
     for (const dir of [-1, 1]) {
       const pts: THREE.Vector3[] = [];
       for (let i = 0; i <= 10; i++) {
         const t = i / 10;
-        pts.push(sashOrigin.clone().add(new THREE.Vector3(dir * (0.02 + t * 0.04), -t * 0.56, 0.015 + t * 0.04)));
+        pts.push(sashOrigin.clone().add(new THREE.Vector3(dir * (0.018 + t * 0.036), -t * 0.54, 0.012 + t * 0.03)));
       }
       panels.push(
         buildRibbonPanel(
@@ -1528,12 +2292,13 @@ function buildHanfu(
           `hanfu_waist_tail_${dir > 0 ? 'l' : 'r'}`,
           'accent',
           pts,
-          0.04,
+          0.036,
           'torso',
           L.torsoQuat,
           L.chest,
           [0],
-          2.3,
+          2.2,
+          2,
         ),
       );
     }
@@ -1541,75 +2306,59 @@ function buildHanfu(
 
   if (includeTop) {
     const topSlot: ClothPanelSpec['colorSlot'] = includeBottom ? 'secondary' : 'primary';
-    panels.push(
-      buildTubePanel(L, {
-        id: 'hanfu_blouse',
-        colorSlot: topSlot,
+    const blouse = buildTailoredTop(L, {
+      idPrefix: 'hanfu',
+      colorSlot: topSlot,
+      weave: 'silk',
+      yBottom: includeBottom ? 1.10 : 0.84,
+      armpitY: 1.20,
+      splitFront: 'wrap',
+      wrapOverlap: 0.24,
+      chestEase: 0.014,
+      waistEase: 0.014,
+      hipEase: 0.020,
+      frontNeckDrop: 0.075,
+      backNeckDrop: 0.016,
+      collar: {
+        type: 'kimono_eri',
+        colorSlot: 'accent',
         weave: 'silk',
-        rows: 11,
-        cols: 28,
-        closedU: true,
-        yTop: L.neckBase.y - 0.005,
-        yBottom: includeBottom ? L.chest.y - 0.11 : L.pelvis.y - 0.06,
-        profile: (v, theta) => {
-          const frontAngle = Math.abs(Math.atan2(Math.sin(theta), Math.cos(theta)));
-          const yNeck = v < 0.35 && frontAngle < 0.6 ? -(1 - v / 0.35) * (0.6 - frontAngle) * 0.16 : 0;
-          return [L.chestRadiusX + 0.046, L.chestRadiusZ + 0.048, yNeck];
-        },
-        attachRule: (r, _c, _v, _t, p, idx) => {
-          if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-          if (r <= 2) return makeShoulderBlendedAttachment(idx, p, L, 0.55);
-          return null;
-        },
-        stiffnessScale: 0.8,
-        windScale: 0.7,
-      }),
-    );
-
-    panels.push(
-      buildSleevePanel(L, {
-        id: 'hanfu_sleeve_l',
-        side: 'left',
-        colorSlot: topSlot,
-        weave: 'silk',
+      },
+      sleeves: {
         style: 'bell_curved',
-        lengthRatio: 0.96,
-        fullness: options.sleeveFullness * 1.12,
-        hangingDrop: 0.34,
+        lengthRatio: 0.95,
+        fullness: options.sleeveFullness * 1.08,
+        hangingDrop: 0.20,
         stiffnessScale: 0.58,
-        windScale: 1.9,
-      }),
-      buildSleevePanel(L, {
-        id: 'hanfu_sleeve_r',
-        side: 'right',
-        colorSlot: topSlot,
-        weave: 'silk',
-        style: 'bell_curved',
-        lengthRatio: 0.96,
-        fullness: options.sleeveFullness * 1.12,
-        hangingDrop: 0.34,
-        stiffnessScale: 0.58,
-        windScale: 1.9,
-      }),
-    );
+        windScale: 1.75,
+      },
+      bodyRows: includeBottom ? 8 : 16,
+      stiffnessScale: 0.72,
+      windScale: 0.8,
+      layer: 0,
+      skinOffset: 0.005,
+    });
+    panels.push(...blouse.panels);
+    stitches.push(...blouse.stitches);
 
     if (options.showAccessory) {
       const piboPts: THREE.Vector3[] = [];
-      for (let i = 0; i <= 26; i++) {
-        const t = i / 26;
+      const segs = 26;
+      for (let i = 0; i <= segs; i++) {
+        const t = i / segs;
         if (t < 0.32) {
           const lt = t / 0.32;
           piboPts.push(
             L.leftElbow
               .clone()
-              .add(new THREE.Vector3(0.08 * (1 - lt), -0.58 * (1 - lt), 0.04))
-              .lerp(L.leftShoulder.clone().add(new THREE.Vector3(0.02, 0.045, -0.02)), lt),
+              .add(new THREE.Vector3(0.065 * (1 - lt), -0.52 * (1 - lt), 0.03))
+              .lerp(L.leftShoulder.clone().add(new THREE.Vector3(0.01, 0.042, -0.02)), lt),
           );
         } else if (t <= 0.68) {
           const mt = (t - 0.32) / 0.36;
-          const leftTop = L.leftShoulder.clone().add(new THREE.Vector3(0.02, 0.045, -0.03));
-          const backMid = L.neckBase.clone().add(new THREE.Vector3(0, -0.06, -0.14));
-          const rightTop = L.rightShoulder.clone().add(new THREE.Vector3(-0.02, 0.045, -0.03));
+          const leftTop = L.leftShoulder.clone().add(new THREE.Vector3(0.01, 0.042, -0.03));
+          const backMid = L.neckBase.clone().add(new THREE.Vector3(0, -0.05, -0.10));
+          const rightTop = L.rightShoulder.clone().add(new THREE.Vector3(-0.01, 0.042, -0.03));
           const p1 = leftTop.clone().lerp(backMid, mt);
           const p2 = backMid.clone().lerp(rightTop, mt);
           piboPts.push(p1.lerp(p2, mt));
@@ -1618,8 +2367,8 @@ function buildHanfu(
           piboPts.push(
             L.rightShoulder
               .clone()
-              .add(new THREE.Vector3(-0.02, 0.045, -0.02))
-              .lerp(L.rightElbow.clone().add(new THREE.Vector3(-0.08, -0.58, 0.04)), rt),
+              .add(new THREE.Vector3(-0.01, 0.042, -0.02))
+              .lerp(L.rightElbow.clone().add(new THREE.Vector3(-0.065, -0.52, 0.03)), rt),
           );
         }
       }
@@ -1629,14 +2378,14 @@ function buildHanfu(
         'hanfu_pibo',
         'trim',
         piboPts,
-        0.11,
+        0.095,
         'torso',
         L.torsoQuat,
         L.chest,
         [],
-        2.5,
+        2.4,
+        2,
       );
-      piboSpec.weave = 'silk';
       const stride = 4;
       for (const [rowIdx, frame, pos] of [
         [8, 'leftShoulder', L.leftShoulder],
@@ -1655,20 +2404,19 @@ function buildHanfu(
             vertexIndex: vIdx,
             frameA: frame,
             offsetA: worldToBoneLocal(p, pos, L.torsoQuat),
-            strength: 0.88,
+            strength: 0.72,
           });
-          piboSpec.invMasses[vIdx] = 0.25;
         }
       }
       panels.push(piboSpec);
     }
   }
 
-  return { panels, extraColliders: () => [] };
+  return { panels, stitches, extraColliders: () => [] };
 }
 
 // ============================================================================
-// 7. VICTORIAN DRESS (Corseted Bodice, Leg-of-Mutton Sleeves & Crinoline Gown)
+// 7. VICTORIAN DRESS (Sculpted Corset Bodice, Leg-of-Mutton Sleeves & Crinoline Gown)
 // ============================================================================
 function buildVictorianDress(
   L: RigLandmarks,
@@ -1677,93 +2425,67 @@ function buildVictorianDress(
   includeBottom = true,
 ): BuiltGarment {
   const panels: ClothPanelSpec[] = [];
+  const stitches: SeamStitchSpec[] = [];
   const vol = options.skirtVolume;
-  const skirtBottom = THREE.MathUtils.lerp(0.42, 0.05, (options.skirtLength - 30) / 70);
+  const skirtBottom = THREE.MathUtils.lerp(0.42, 0.06, (options.skirtLength - 30) / 70);
   const isHighCollar = options.collarStyle === 'traditional';
 
   if (includeTop) {
     const bodiceSlot: ClothPanelSpec['colorSlot'] = includeBottom ? 'secondary' : 'primary';
-    panels.push(
-      buildTubePanel(L, {
-        id: 'victorian_bodice',
-        colorSlot: bodiceSlot,
-        weave: 'brocade',
-        rows: 13,
-        cols: 32,
-        closedU: true,
-        yTop: isHighCollar ? L.neckBase.y + 0.04 : L.neckBase.y - 0.055,
-        yBottom: L.waist.y - 0.04,
-        profile: (v, theta) => {
-          if (isHighCollar && v < 0.14) return [0.068, 0.068];
-          const frontAngle = Math.abs(Math.atan2(Math.sin(theta), Math.cos(theta)));
-          const sweetheart = !isHighCollar && v < 0.2 ? -Math.cos(frontAngle * 2) * 0.02 * (1 - v / 0.2) : 0;
-          const vWaist = v > 0.78 && frontAngle < 0.7 ? -(0.7 - frontAngle) * 0.055 * ((v - 0.78) / 0.22) : 0;
-          // Generous clearance over dense chest/bust colliders so bust NEVER pokes through!
-          const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.048, L.waistRadiusX + 0.032, v);
-          const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.056, L.waistRadiusZ + 0.034, v);
-          return [rx, rz, sweetheart + vWaist];
-        },
-        attachRule: (r, _c, v, _t, p, idx) => {
-          if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-          if (v < 0.28) return makeShoulderBlendedAttachment(idx, p, L, 0.7);
-          return {
-            vertexIndex: idx,
-            frameA: 'torso',
-            offsetA: worldToBoneLocal(p, L.chest, L.torsoQuat),
-            strength: 0.28,
-          };
-        },
-        stiffnessScale: 1.75,
-        windScale: 0.18,
-      }),
-    );
-
-    panels.push(
-      buildSleevePanel(L, {
-        id: 'victorian_sleeve_l',
-        side: 'left',
-        colorSlot: bodiceSlot,
-        weave: 'brocade',
+    const bodice = buildTailoredTop(L, {
+      idPrefix: 'victorian',
+      colorSlot: bodiceSlot,
+      weave: 'brocade',
+      yBottom: 1.00,
+      armpitY: 1.22,
+      splitFront: 'closed',
+      chestEase: 0.008,
+      waistEase: 0.007, // Sculpted Victorian corset waist nip!
+      hipEase: 0.010,
+      frontNeckDrop: isHighCollar ? 0.014 : 0.088,
+      backNeckDrop: isHighCollar ? 0.008 : 0.036,
+      collar: isHighCollar
+        ? { type: 'mandarin', colorSlot: 'accent', weave: 'brocade', height: 0.036 }
+        : undefined,
+      sleeves: {
         style: 'puff_gigot',
         lengthRatio: isHighCollar ? 0.94 : 0.48,
-        fullness: options.sleeveFullness * 1.15,
-        stiffnessScale: 1.45,
-        windScale: 0.75,
-      }),
-      buildSleevePanel(L, {
-        id: 'victorian_sleeve_r',
-        side: 'right',
-        colorSlot: bodiceSlot,
-        weave: 'brocade',
-        style: 'puff_gigot',
-        lengthRatio: isHighCollar ? 0.94 : 0.48,
-        fullness: options.sleeveFullness * 1.15,
-        stiffnessScale: 1.45,
-        windScale: 0.75,
-      }),
-    );
+        fullness: options.sleeveFullness * 1.12,
+        stiffnessScale: 1.4,
+        windScale: 0.7,
+      },
+      bodyRows: 12,
+      stiffnessScale: 1.65,
+      windScale: 0.2,
+      tailorShrink: 0.955,
+      layer: 1,
+      skinOffset: 0.0055,
+      ignoreColliderTags: ['victorian_crinoline', 'victorian_overskirt_support'],
+    });
+    panels.push(...bodice.panels);
+    stitches.push(...bodice.stitches);
   }
 
   if (includeBottom) {
     panels.push(
-      buildTubePanel(L, {
+      buildContouredTube(L, {
         id: 'victorian_crinoline_skirt',
         colorSlot: 'primary',
         weave: 'brocade',
         pattern: 'victorian_damask',
         rows: 22,
-        cols: 44,
+        cols: 54,
         closedU: true,
-        yTop: L.waist.y - 0.03,
+        yTop: 1.03,
         yBottom: skirtBottom,
-        profile: (v, theta) => {
-          const bell = Math.pow(Math.sin(v * Math.PI * 0.55), 0.72);
+        easeProfile: (v, theta) => {
+          const bell = Math.pow(Math.sin(v * Math.PI * 0.54), 0.76);
           const backFactor = Math.max(0, -Math.cos(theta));
-          const bustle = backFactor * 0.12 * vol * Math.sin(v * Math.PI * 0.85);
-          const pleats = Math.sin(theta * 24) * (0.010 + 0.014 * v);
-          const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.032, 0.48 * vol, bell) + pleats;
-          const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.032, 0.45 * vol, bell) + bustle + pleats;
-          return [rx, rz, 0, -bustle * 0.36];
+          const bustle = backFactor * 0.11 * vol * Math.sin(v * Math.PI * 0.85);
+          const pleats = Math.sin(theta * 24) * (0.006 + 0.012 * v);
+          const easeX = THREE.MathUtils.lerp(0.009, 0.30 * vol, bell) + pleats;
+          const easeZ = THREE.MathUtils.lerp(0.010, 0.28 * vol, bell) + bustle + pleats;
+          return [easeX, easeZ, 0, -bustle * 0.32];
         },
         attachRule: (r, _c, _v, _t, p, idx) =>
           r === 0
@@ -1774,31 +2496,34 @@ function buildVictorianDress(
                 strength: 1.0,
               }
             : null,
-        stiffnessScale: 1.3,
-        windScale: 0.95,
+        stiffnessScale: 1.25,
+        windScale: 0.9,
+        preservePleatAngles: 0.38,
+        layer: 0,
+        skinOffset: 0.0055,
         ignoreColliderTags: ['victorian_overskirt_support'],
       }),
     );
 
     if (options.showAccessory) {
       panels.push(
-        buildTubePanel(L, {
+        buildContouredTube(L, {
           id: 'victorian_overskirt',
           colorSlot: 'secondary',
           weave: 'brocade',
           rows: 13,
-          cols: 36,
+          cols: 44,
           closedU: true,
-          yTop: L.waist.y - 0.02,
-          yBottom: L.pelvis.y - 0.32,
-          profile: (v, theta) => {
+          yTop: 1.025,
+          yBottom: 0.56,
+          easeProfile: (v, theta) => {
             const backFactor = Math.max(0, -Math.cos(theta));
-            const swag = Math.sin(theta * 2 - Math.PI / 2) * 0.042 * v;
-            const bustle = backFactor * 0.14 * vol * v;
-            const ruffle = Math.sin(theta * 18) * 0.014 * v;
-            const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.052, 0.49 * vol, Math.pow(v, 0.68)) + ruffle;
-            const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.052, 0.47 * vol, Math.pow(v, 0.68)) + bustle + ruffle;
-            return [rx, rz, swag, -bustle * 0.38];
+            const swag = Math.sin(theta * 2 - Math.PI / 2) * 0.036 * v;
+            const bustle = backFactor * 0.12 * vol * v;
+            const ruffle = Math.sin(theta * 18) * 0.010 * v;
+            const easeX = THREE.MathUtils.lerp(0.018, 0.31 * vol, Math.pow(v, 0.72)) + ruffle;
+            const easeZ = THREE.MathUtils.lerp(0.018, 0.29 * vol, Math.pow(v, 0.72)) + bustle + ruffle;
+            return [easeX, easeZ, swag, -bustle * 0.34];
           },
           attachRule: (r, _c, _v, _t, p, idx) =>
             r === 0
@@ -1809,8 +2534,10 @@ function buildVictorianDress(
                   strength: 1.0,
                 }
               : null,
-          stiffnessScale: 1.35,
-          windScale: 1.05,
+          stiffnessScale: 1.3,
+          windScale: 1.0,
+          layer: 2,
+          skinOffset: 0.012,
           ignoreColliderTags: ['victorian_crinoline'],
         }),
       );
@@ -1822,18 +2549,18 @@ function buildVictorianDress(
       ? [
           {
             type: 'ellipsoid',
-            a: Lm.pelvis.clone().add(new THREE.Vector3(0, -0.34, -0.05 * vol)),
-            r: 0.56 * vol,
-            radii: new THREE.Vector3(0.42 * vol, 0.51, 0.44 * vol),
+            a: Lm.pelvis.clone().add(new THREE.Vector3(0, -0.38, -0.04 * vol)),
+            r: 0.45 * vol,
+            radii: new THREE.Vector3(0.32 * vol, 0.44, 0.34 * vol),
             quat: Lm.pelvisQuat.clone(),
             invQuat: Lm.pelvisQuat.clone().invert(),
             tag: 'victorian_crinoline',
           },
           {
             type: 'ellipsoid',
-            a: Lm.pelvis.clone().add(new THREE.Vector3(0, -0.28, -0.055 * vol)),
-            r: 0.66 * vol,
-            radii: new THREE.Vector3(0.50 * vol, 0.54, 0.52 * vol),
+            a: Lm.pelvis.clone().add(new THREE.Vector3(0, -0.34, -0.045 * vol)),
+            r: 0.50 * vol,
+            radii: new THREE.Vector3(0.37 * vol, 0.45, 0.39 * vol),
             quat: Lm.pelvisQuat.clone(),
             invQuat: Lm.pelvisQuat.clone().invert(),
             tag: 'victorian_overskirt_support',
@@ -1841,96 +2568,536 @@ function buildVictorianDress(
         ]
       : [];
 
-  return { panels, extraColliders };
+  return { panels, stitches, extraColliders };
 }
 
 // ============================================================================
-// NEW TRADITIONAL TOP & BOTTOM BUILDERS: HAORI, MAMIANQUN & HAKAMA
+// 8. HAORI, MAMIANQUN & HAKAMA (Traditional Tops & Pleated Bottoms)
 // ============================================================================
 function buildHaori(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const panels: ClothPanelSpec[] = [];
-  const hemY = THREE.MathUtils.lerp(0.84, 0.46, (options.skirtLength - 30) / 70);
-
-  panels.push(
-    buildTubePanel(L, {
-      id: 'haori_body',
+  const hemY = THREE.MathUtils.lerp(0.84, 0.48, (options.skirtLength - 30) / 70);
+  const haori = buildTailoredTop(L, {
+    idPrefix: 'haori',
+    colorSlot: 'primary',
+    weave: 'silk',
+    yBottom: hemY,
+    armpitY: 1.19,
+    splitFront: 'open',
+    openFrontGap: 0.035,
+    chestEase: 0.018,
+    waistEase: 0.028,
+    hipEase: 0.030,
+    hemFlareX: 0.035,
+    hemFlareZ: 0.025,
+    frontNeckDrop: 0.068,
+    backNeckDrop: 0.012,
+    collar: {
+      type: 'kimono_eri',
       colorSlot: 'primary',
       weave: 'silk',
-      rows: 18,
-      cols: 32,
-      closedU: false,
-      angleStart: 0.24, // Open front haori lapel
-      angleEnd: Math.PI * 2 - 0.24,
-      yTop: L.neckBase.y - 0.005,
-      yBottom: hemY,
-      profile: (v) => {
-        const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.056, 0.27, v);
-        const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.058, 0.22, v);
-        return [rx, rz];
-      },
-      attachRule: (r, _c, _v, _t, p, idx) => {
-        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        if (r === 1) return makeShoulderBlendedAttachment(idx, p, L, 0.55);
-        return null;
-      },
-      stiffnessScale: 1.15,
-      windScale: 1.1,
+    },
+    sleeves: {
+      style: 'hanging_rectangular',
+      lengthRatio: 0.80,
+      fullness: options.sleeveFullness,
+      hangingDrop: 0.16,
+      stiffnessScale: 1.05,
+      windScale: 1.2,
+    },
+    stiffnessScale: 1.1,
+    windScale: 1.05,
+    layer: 1,
+    skinOffset: 0.006,
+  });
+  return { panels: haori.panels, stitches: haori.stitches, extraColliders: () => [] };
+}
+
+function buildMamianqun(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
+  const hemY = THREE.MathUtils.lerp(0.45, 0.08, (options.skirtLength - 30) / 70);
+  const vol = options.skirtVolume;
+
+  const panel = buildContouredTube(L, {
+    id: 'hanfu_mamianqun',
+    colorSlot: 'primary',
+    weave: 'brocade',
+    pattern: 'hanfu_hem',
+    rows: 22,
+    cols: 64,
+    closedU: true,
+    yTop: 1.05,
+    yBottom: hemY,
+    easeProfile: (v, theta) => {
+      // Contoured waist yoke -> flat smooth front & back horse-face panels + crisp accordion side pleats!
+      const pleatStart = THREE.MathUtils.smoothstep(v, 0.04, 0.18);
+      const sideMask = THREE.MathUtils.smoothstep(Math.abs(Math.sin(theta)), 0.34, 0.56);
+      const saw = Math.asin(Math.sin(theta * 28)) / (Math.PI / 2);
+      const pleatAmp = pleatStart * sideMask * (0.008 + 0.022 * v) * vol;
+      const flareX = THREE.MathUtils.lerp(0.007, 0.20 * vol, Math.pow(v, 0.88)) + pleatAmp * saw;
+      const flareZ = THREE.MathUtils.lerp(0.007, 0.14 * vol, Math.pow(v, 0.88)) + pleatAmp * saw * 0.45;
+      return [flareX, flareZ];
+    },
+    attachRule: (r, _c, _v, _t, p, idx) =>
+      r <= 1
+        ? {
+            vertexIndex: idx,
+            frameA: 'pelvis',
+            offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
+            strength: r === 0 ? 1.0 : 0.55,
+          }
+        : null,
+    stiffnessScale: 1.35,
+    windScale: 1.2,
+    preservePleatAngles: 0.80,
+    layer: 1,
+    skinOffset: 0.0055,
+  });
+
+  return { panels: [panel], extraColliders: () => [] };
+}
+
+function buildHakama(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
+  const hemY = THREE.MathUtils.lerp(0.45, 0.08, (options.skirtLength - 30) / 70);
+  const vol = options.skirtVolume;
+  const panels: ClothPanelSpec[] = [];
+
+  panels.push(
+    buildContouredTube(L, {
+      id: 'hakama_waistband',
+      colorSlot: 'accent',
+      weave: 'cotton',
+      rows: 4,
+      cols: 36,
+      closedU: true,
+      yTop: 1.075,
+      yBottom: 1.015,
+      easeProfile: () => [0.011, 0.011],
+      attachRule: (_r, _c, _v, _t, p, idx) => ({
+        vertexIndex: idx,
+        frameA: 'pelvis',
+        offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
+        strength: 0.95,
+      }),
+      stiffnessScale: 2.0,
+      windScale: 0.08,
+      layer: 2,
+      skinOffset: 0.009,
     }),
   );
 
   panels.push(
-    buildSleevePanel(L, {
-      id: 'haori_sleeve_l',
-      side: 'left',
+    buildContouredTube(L, {
+      id: 'hakama_pleats',
       colorSlot: 'primary',
-      weave: 'silk',
-      style: 'hanging_rectangular',
-      lengthRatio: 0.80,
-      fullness: options.sleeveFullness,
-      hangingDrop: 0.24,
-      stiffnessScale: 1.05,
-      windScale: 1.25,
-    }),
-    buildSleevePanel(L, {
-      id: 'haori_sleeve_r',
-      side: 'right',
-      colorSlot: 'primary',
-      weave: 'silk',
-      style: 'hanging_rectangular',
-      lengthRatio: 0.80,
-      fullness: options.sleeveFullness,
-      hangingDrop: 0.24,
-      stiffnessScale: 1.05,
-      windScale: 1.25,
+      weave: 'wool',
+      pattern: 'hakama_weave',
+      rows: 22,
+      cols: 60,
+      closedU: true,
+      yTop: 1.025,
+      yBottom: hemY,
+      easeProfile: (v, theta) => {
+        const pleatStart = THREE.MathUtils.smoothstep(v, 0.02, 0.14);
+        const deepPleat = pleatStart * Math.cos(theta * 10) * (0.014 + 0.014 * v);
+        const flareX = THREE.MathUtils.lerp(0.009, 0.17 * vol, v) + deepPleat;
+        const flareZ = THREE.MathUtils.lerp(0.009, 0.11 * vol, v) + deepPleat * 0.65;
+        return [flareX, flareZ];
+      },
+      attachRule: (r, _c, _v, _t, p, idx) =>
+        r <= 1
+          ? {
+              vertexIndex: idx,
+              frameA: 'pelvis',
+              offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
+              strength: r === 0 ? 1.0 : 0.55,
+            }
+          : null,
+      stiffnessScale: 1.45,
+      windScale: 1.05,
+      preservePleatAngles: 0.78,
+      layer: 1,
+      skinOffset: 0.0055,
     }),
   );
 
   return { panels, extraColliders: () => [] };
 }
 
-function buildMamianqun(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const hemY = THREE.MathUtils.lerp(0.45, 0.07, (options.skirtLength - 30) / 70);
+// ============================================================================
+// 9. GRECIAN CHITON (Clavicle-Pinned Classical Drapery — Showcases Shoulder Position!)
+// ============================================================================
+function buildGrecianChiton(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
+  const panels: ClothPanelSpec[] = [];
+  const hemY = THREE.MathUtils.lerp(0.46, 0.08, (options.skirtLength - 30) / 70);
+
+  panels.push(
+    buildContouredTube(L, {
+      id: 'grecian_chiton',
+      colorSlot: 'primary',
+      weave: 'linen',
+      rows: 26,
+      cols: 44,
+      closedU: true,
+      yTop: 1.395,
+      yBottom: hemY,
+      easeProfile: (v, theta, y) => {
+        const shoulderProx = Math.abs(Math.sin(theta));
+        // Natural classical cowl sag between the two clavicle clasps
+        const cowlDip = v < 0.24 ? -(1 - shoulderProx) * 0.072 * (1 - v / 0.24) : 0;
+        const drapeFolds = Math.sin(theta * 16) * (0.007 + 0.011 * v);
+        const waistPinch = Math.exp(-Math.pow((y - 1.07) / 0.07, 2)) * 0.018;
+        const flare = THREE.MathUtils.lerp(0.022, 0.11, Math.pow(v, 0.9));
+        return [Math.max(0.008, flare - waistPinch) + drapeFolds, Math.max(0.008, flare * 0.88 - waistPinch) + drapeFolds, cowlDip];
+      },
+      attachRule: (r, _c, _v, theta, p, idx) => {
+        // Pin specifically at the two shoulder fibula clasps so lifting one shoulder pulls diagonal cowl folds!
+        if (r === 0 && Math.abs(Math.sin(theta)) > 0.78) {
+          return makeShoulderBlendedAttachment(idx, p, L, 1.0);
+        }
+        if (Math.abs(p.y - (L.waist.y + 0.04)) < 0.025) {
+          return {
+            vertexIndex: idx,
+            frameA: 'torso',
+            offsetA: worldToBoneLocal(p, L.chest, L.torsoQuat),
+            strength: 0.35,
+          };
+        }
+        return null;
+      },
+      stiffnessScale: 0.52,
+      windScale: 1.55,
+      layer: 1,
+      skinOffset: 0.0055,
+    }),
+  );
+
+  if (options.showAccessory) {
+    panels.push(
+      buildContouredTube(L, {
+        id: 'grecian_apoptygma',
+        colorSlot: 'secondary',
+        weave: 'linen',
+        rows: 14,
+        cols: 38,
+        closedU: true,
+        yTop: 1.398,
+        yBottom: 0.84,
+        easeProfile: (v, theta) => {
+          const shoulderProx = Math.abs(Math.sin(theta));
+          const cowlDip = v < 0.32 ? -(1 - shoulderProx) * 0.062 * (1 - v / 0.32) : 0;
+          const wave = Math.sin(theta * 14) * 0.011 * v;
+          const flare = THREE.MathUtils.lerp(0.030, 0.068, v);
+          return [flare + wave, flare * 0.92 + wave, cowlDip];
+        },
+        attachRule: (r, _c, _v, theta, p, idx) =>
+          r === 0 && Math.abs(Math.sin(theta)) > 0.76
+            ? makeShoulderBlendedAttachment(idx, p, L, 1.0)
+            : null,
+        stiffnessScale: 0.48,
+        windScale: 1.75,
+        layer: 2,
+        skinOffset: 0.0105,
+      }),
+    );
+  }
+
+  const rigidMeshes: BuiltGarment['rigidMeshes'] = (Lm, pal) => {
+    const g = new THREE.Group();
+    const goldMat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.35, metalness: 0.45 });
+    for (const sPos of [Lm.leftClavicleMid, Lm.rightClavicleMid]) {
+      const clasp = new THREE.Mesh(new THREE.SphereGeometry(0.014, 12, 10), goldMat);
+      clasp.userData.colorSlot = 'accent';
+      clasp.scale.set(1.2, 0.65, 1.2);
+      clasp.position.copy(sPos).add(new THREE.Vector3(0, 0.025, 0.006));
+      g.add(clasp);
+    }
+    if (options.showAccessory) {
+      const cord = new THREE.Mesh(
+        new THREE.TorusGeometry(Lm.waistRadiusX + 0.016, 0.006, 10, 32),
+        goldMat,
+      );
+      cord.userData.colorSlot = 'accent';
+      cord.rotation.x = Math.PI / 2;
+      cord.scale.set(1, (Lm.waistRadiusZ + 0.016) / (Lm.waistRadiusX + 0.016), 1);
+      cord.position.copy(Lm.waist).add(new THREE.Vector3(0, 0.04, 0));
+      g.add(cord);
+    }
+    return g;
+  };
+
+  return { panels, extraColliders: () => [], rigidMeshes };
+}
+
+// ============================================================================
+// 10. SHOULDER CLOAK & FITTED INNER TUNIC (Clavicle-Hugging Mantle!)
+// ============================================================================
+function buildShoulderCloak(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
+  const panels: ClothPanelSpec[] = [];
+  const stitches: SeamStitchSpec[] = [];
+  const cloakBottom = THREE.MathUtils.lerp(0.55, 0.12, (options.skirtLength - 30) / 70);
+
+  if (options.showAccessory) {
+    const tunic = buildTailoredTop(L, {
+      idPrefix: 'cloak_tunic',
+      colorSlot: 'secondary',
+      weave: 'linen',
+      yBottom: 0.68,
+      armpitY: 1.22,
+      splitFront: 'closed',
+      chestEase: 0.012,
+      waistEase: 0.014,
+      hipEase: 0.020,
+      hemFlareX: 0.035,
+      hemFlareZ: 0.025,
+      frontNeckDrop: 0.036,
+      waistBeltY: 1.03,
+      waistBeltStrength: 0.45,
+      sleeves: {
+        style: 'fitted',
+        lengthRatio: 0.92,
+        fullness: 0.92,
+        stiffnessScale: 0.9,
+        windScale: 0.65,
+      },
+      stiffnessScale: 0.85,
+      windScale: 0.65,
+      layer: 0,
+      skinOffset: 0.0048,
+    });
+    panels.push(...tunic.panels);
+    stitches.push(...tunic.stitches);
+  }
+
+  // Sweeping shoulder-draped mantle hugging neck & sloping cleanly over both deltoids!
+  panels.push(
+    buildContouredTube(L, {
+      id: 'shoulder_mantle',
+      colorSlot: 'primary',
+      weave: 'wool',
+      rows: 24,
+      cols: 42,
+      closedU: false,
+      angleStart: 0.30,
+      angleEnd: Math.PI * 2 - 0.30,
+      yTop: 1.41,
+      yBottom: cloakBottom,
+      easeProfile: (v, theta) => {
+        // Row 0 hugs neck closely (+1.2cm), then drapes cleanly over shoulders & flares dramatically down back!
+        const shoulderYoke = THREE.MathUtils.smoothstep(v, 0.0, 0.16);
+        const flare = Math.pow(v, 0.82);
+        const fold = Math.sin(theta * 12) * 0.018 * v;
+        const easeX = 0.012 + shoulderYoke * 0.055 + flare * 0.28 + fold;
+        const easeZ = 0.012 + shoulderYoke * 0.038 + flare * 0.24 + fold;
+        return [easeX, easeZ, 0, -0.04 * flare];
+      },
+      attachRule: (r, _c, _v, _t, p, idx) => {
+        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 0.95);
+        if (r === 1) return makeShoulderBlendedAttachment(idx, p, L, 0.48);
+        return null;
+      },
+      stiffnessScale: 0.95,
+      windScale: 1.65,
+      layer: 2,
+      skinOffset: 0.011,
+    }),
+  );
+
+  const rigidMeshes: BuiltGarment['rigidMeshes'] = (Lm, pal) => {
+    const g = new THREE.Group();
+    const brassMat = new THREE.MeshStandardMaterial({ color: pal.trim, roughness: 0.35, metalness: 0.5 });
+    for (const sPos of [Lm.leftClavicleMid, Lm.rightClavicleMid]) {
+      const brooch = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.008, 16), brassMat);
+      brooch.userData.colorSlot = 'trim';
+      brooch.rotation.x = Math.PI / 2;
+      brooch.position.copy(sPos).add(new THREE.Vector3(0, 0.006, 0.062));
+      g.add(brooch);
+    }
+    return g;
+  };
+
+  return { panels, stitches, extraColliders: () => [], rigidMeshes };
+}
+
+// ============================================================================
+// 11. MODERN SHIRT (HandRef Signature Garment! Cut, Fit, Sleeves, Buttons 1..7)
+// ============================================================================
+function buildModernShirt(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
+  const isSlim = options.fit === 'slim';
+  const isLoose = options.fit === 'loose';
+
+  const chestEase = isSlim ? 0.009 : isLoose ? 0.024 : 0.015;
+  const waistEase = isSlim ? 0.012 : isLoose ? 0.036 : 0.024;
+  const hipEase = isSlim ? 0.014 : isLoose ? 0.030 : 0.021;
+
+  const lenRatio = options.sleeveLength === 'short' ? 0.42 : 0.96;
+  const sleeveFull = isSlim ? 0.80 : isLoose ? 1.25 : 0.98;
+
+  const shirt = buildTailoredTop(L, {
+    idPrefix: 'shirt',
+    colorSlot: 'primary',
+    weave: 'cotton',
+    yBottom: 0.75,
+    armpitY: 1.215,
+    splitFront: 'buttons',
+    unbuttoned: options.unbuttoned,
+    chestEase,
+    waistEase,
+    hipEase,
+    frontNeckDrop: options.unbuttoned[0] ? 0.036 : 0.016,
+    backNeckDrop: 0.008,
+    shirttailHem: true,
+    collar: {
+      type: 'folded_shirt',
+      colorSlot: 'secondary',
+      weave: 'cotton',
+      height: 0.028,
+    },
+    sleeves: {
+      style: 'fitted',
+      lengthRatio: lenRatio,
+      fullness: sleeveFull,
+      stiffnessScale: 1.0,
+      windScale: 0.85,
+    },
+    bodyRows: 18,
+    colsHalf: 10,
+    stiffnessScale: 1.05,
+    windScale: 0.9,
+    tailorShrink: isSlim ? 0.96 : isLoose ? 0.992 : 0.978,
+    layer: 1,
+    skinOffset: 0.0068,
+  });
+
+  return { panels: shirt.panels, stitches: shirt.stitches, extraColliders: () => [] };
+}
+
+// ============================================================================
+// 12. TRENCH COAT (Tailored Belted Lapel Outerwear)
+// ============================================================================
+function buildTrenchCoat(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
+  const hemY = THREE.MathUtils.lerp(0.68, 0.24, (options.skirtLength - 30) / 70);
+
+  const coat = buildTailoredTop(L, {
+    idPrefix: 'coat',
+    colorSlot: 'primary',
+    weave: 'wool',
+    yBottom: hemY,
+    armpitY: 1.205,
+    splitFront: options.showAccessory ? 'wrap' : 'open',
+    wrapOverlap: 0.18,
+    openFrontGap: 0.025,
+    chestEase: 0.018,
+    waistEase: options.showAccessory ? 0.014 : 0.028,
+    hipEase: 0.024,
+    hemFlareX: 0.11,
+    hemFlareZ: 0.085,
+    frontNeckDrop: 0.072,
+    backNeckDrop: 0.010,
+    waistBeltY: options.showAccessory ? 1.035 : undefined,
+    waistBeltStrength: 0.52,
+    collar: options.showAccessory
+      ? { type: 'trench_lapel', colorSlot: 'secondary', weave: 'wool', height: 0.038 }
+      : undefined,
+    sleeves: {
+      style: 'fitted',
+      lengthRatio: 0.96,
+      fullness: 1.22,
+      stiffnessScale: 1.4,
+      windScale: 0.65,
+    },
+    bodyRows: 22,
+    stiffnessScale: 1.45,
+    windScale: 0.85,
+    tailorShrink: 0.98,
+    layer: 1,
+    skinOffset: 0.0065,
+  });
+
+  const rigidMeshes: BuiltGarment['rigidMeshes'] = options.showAccessory
+    ? (Lm, pal) => {
+        const g = new THREE.Group();
+        const beltMat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.52 });
+        const belt = new THREE.Mesh(
+          new THREE.CylinderGeometry(Lm.waistRadiusX + 0.019, Lm.waistRadiusX + 0.020, 0.042, 32, 1, true),
+          beltMat,
+        );
+        belt.userData.colorSlot = 'accent';
+        belt.scale.set(1, 1, (Lm.waistRadiusZ + 0.019) / (Lm.waistRadiusX + 0.019));
+        belt.position.copy(Lm.waist);
+        belt.quaternion.copy(Lm.pelvisQuat);
+        g.add(belt);
+        return g;
+      }
+    : undefined;
+
+  return { panels: coat.panels, stitches: coat.stitches, extraColliders: () => [], rigidMeshes };
+}
+
+// ============================================================================
+// 13. DOWN JACKET (Tailored Quilted Puffer Baffles & Insulated Stand Collar)
+// ============================================================================
+function buildDownJacket(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
+  const jacket = buildTailoredTop(L, {
+    idPrefix: 'puffer',
+    colorSlot: 'primary',
+    weave: 'cotton',
+    yBottom: 0.78,
+    armpitY: 1.20,
+    splitFront: 'closed',
+    chestEase: 0.024,
+    waistEase: 0.026,
+    hipEase: 0.022,
+    frontNeckDrop: 0.012,
+    backNeckDrop: 0.006,
+    quiltedBaffles: true,
+    collar: {
+      type: 'stand_puffer',
+      colorSlot: 'secondary',
+      weave: 'cotton',
+      height: 0.052,
+    },
+    sleeves: {
+      style: 'puffer',
+      lengthRatio: 0.95,
+      fullness: options.sleeveFullness * 1.05,
+      stiffnessScale: 1.6,
+      windScale: 0.4,
+    },
+    bodyRows: 18,
+    stiffnessScale: 1.75,
+    windScale: 0.45,
+    tailorShrink: 0.985,
+    layer: 1,
+    skinOffset: 0.007,
+  });
+
+  return { panels: jacket.panels, stitches: jacket.stitches, extraColliders: () => [] };
+}
+
+// ============================================================================
+// 14. PLEATED SKIRT (Contoured Waist Yoke + Razor-Sharp Dihedral Knife Pleats!)
+// ============================================================================
+function buildPleatedSkirt(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
+  const lenRatio = (options.skirtLength - 30) / 70;
+  const hemY = THREE.MathUtils.lerp(0.60, 0.14, lenRatio);
   const vol = options.skirtVolume;
 
-  // Authentic Ming Horse-Face Skirt: smooth flat front/back center panels + dense knife side pleats + gold zhuanghua hem!
-  const panel = buildTubePanel(L, {
-    id: 'hanfu_mamianqun',
+  const panel = buildContouredTube(L, {
+    id: 'pleated_skirt',
     colorSlot: 'primary',
-    weave: 'brocade',
-    pattern: 'hanfu_hem',
-    rows: 22,
-    cols: 44,
+    weave: 'wool',
+    rows: 20,
+    cols: 64,
     closedU: true,
-    yTop: L.waist.y + 0.02,
+    yTop: 1.05,
     yBottom: hemY,
-    profile: (v, theta) => {
-      // Smooth front (cos ~ +1) & back (cos ~ -1) horse-face panels, dense side pleats where |sin(theta)| is large!
-      const sideMask = THREE.MathUtils.smoothstep(Math.abs(Math.sin(theta)), 0.32, 0.56);
-      const saw = Math.asin(Math.sin(theta * 26)) / (Math.PI / 2);
-      const pleatAmp = sideMask * (0.010 + 0.024 * v) * vol;
-      const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.028, 0.38 * vol, Math.pow(v, 0.85)) + pleatAmp * saw;
-      const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.030, 0.30 * vol, Math.pow(v, 0.85)) + pleatAmp * saw * 0.5;
-      return [rx, rz];
+    easeProfile: (v, theta) => {
+      // Smooth contoured waist/upper-hip yoke before crisp knife pleats flare out!
+      const pleatMask = THREE.MathUtils.smoothstep(v, 0.04, 0.18);
+      const saw = Math.asin(Math.sin(theta * 24)) / (Math.PI / 2);
+      const pleatAmp = pleatMask * (0.007 + 0.021 * v) * vol;
+      const flareX = THREE.MathUtils.lerp(0.006, 0.13 * vol + 0.08 * lenRatio, Math.pow(v, 0.92)) + saw * pleatAmp;
+      const flareZ = THREE.MathUtils.lerp(0.006, 0.11 * vol + 0.06 * lenRatio, Math.pow(v, 0.92)) + saw * pleatAmp;
+      return [flareX, flareZ];
     },
     attachRule: (r, _c, _v, _t, p, idx) =>
       r <= 1
@@ -1942,597 +3109,36 @@ function buildMamianqun(L: RigLandmarks, options: GarmentOptions): BuiltGarment 
           }
         : null,
     stiffnessScale: 1.35,
-    windScale: 1.3,
-  });
-
-  return { panels: [panel], extraColliders: () => [] };
-}
-
-function buildHakama(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const hemY = THREE.MathUtils.lerp(0.45, 0.08, (options.skirtLength - 30) / 70);
-  const vol = options.skirtVolume;
-
-  const panels: ClothPanelSpec[] = [];
-
-  // Crisp Hakama Waistband (Himo)
-  panels.push(
-    buildTubePanel(L, {
-      id: 'hakama_waistband',
-      colorSlot: 'accent',
-      weave: 'cotton',
-      rows: 4,
-      cols: 28,
-      closedU: true,
-      yTop: L.waist.y + 0.04,
-      yBottom: L.waist.y - 0.03,
-      profile: () => [L.waistRadiusX + 0.038, L.waistRadiusZ + 0.038],
-      attachRule: (_r, _c, _v, _t, p, idx) => ({
-        vertexIndex: idx,
-        frameA: 'pelvis',
-        offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-        strength: 0.95,
-      }),
-      stiffnessScale: 2.0,
-      windScale: 0.1,
-    }),
-  );
-
-  // Wide pleated Hakama skirt-trousers with crisp Sendaihira pinstripe weave & 5 deep box pleats!
-  panels.push(
-    buildTubePanel(L, {
-      id: 'hakama_pleats',
-      colorSlot: 'primary',
-      weave: 'wool',
-      pattern: 'hakama_weave',
-      rows: 22,
-      cols: 42,
-      closedU: true,
-      yTop: L.waist.y - 0.01,
-      yBottom: hemY,
-      profile: (v, theta) => {
-        const deepPleat = Math.cos(theta * 10) * (0.016 + 0.014 * v);
-        const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.035, 0.34 * vol, v) + deepPleat;
-        const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.035, 0.25 * vol, v) + deepPleat * 0.7;
-        return [rx, rz];
-      },
-      attachRule: (r, _c, _v, _t, p, idx) =>
-        r <= 1
-          ? {
-              vertexIndex: idx,
-              frameA: 'pelvis',
-              offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-              strength: r === 0 ? 1.0 : 0.6,
-            }
-          : null,
-      stiffnessScale: 1.45,
-      windScale: 1.1,
-    }),
-  );
-
-  return { panels, extraColliders: () => [] };
-}
-
-// ============================================================================
-// 8. GRECIAN CHITON (Pinned-Shoulder Draped Linen — Showcases Shoulder Position!)
-// ============================================================================
-function buildGrecianChiton(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const panels: ClothPanelSpec[] = [];
-  const hemY = THREE.MathUtils.lerp(0.46, 0.08, (options.skirtLength - 30) / 70);
-
-  // Full draped column chiton pinned ONLY at the left & right shoulders (fibulae) and softly cinched at waist!
-  panels.push(
-    buildTubePanel(L, {
-      id: 'grecian_chiton',
-      colorSlot: 'primary',
-      rows: 24,
-      cols: 36,
-      closedU: true,
-      yTop: L.neckBase.y - 0.02,
-      yBottom: hemY,
-      profile: (v, theta) => {
-        // Cowl neckline sag in front & back between the two shoulder clasps!
-        const shoulderProximity = Math.abs(Math.sin(theta)); // 1 at shoulders, 0 at front/back center
-        const cowlDip = v < 0.28 ? -(1 - shoulderProximity) * 0.085 * (1 - v / 0.28) : 0;
-        const drapeFolds = Math.sin(theta * 18) * (0.012 + 0.012 * v);
-        const y = THREE.MathUtils.lerp(L.neckBase.y - 0.02, hemY, v);
-        // Cinched near empire/natural waist
-        const waistPinch = Math.exp(-Math.pow((y - (L.waist.y + 0.05)) / 0.08, 2)) * 0.045;
-        const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.06, 0.28, v) - waistPinch + drapeFolds;
-        const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.055, 0.24, v) - waistPinch + drapeFolds;
-        return [rx, rz, cowlDip];
-      },
-      attachRule: (r, _c, v, theta, p, idx) => {
-        // Pin specifically at the two shoulder clasps (theta near +PI/2 and -PI/2) so lifting ONE shoulder creates dramatic diagonal cowl folds across the entire chest!
-        if (r === 0 && Math.abs(Math.sin(theta)) > 0.72) {
-          return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        }
-        const y = THREE.MathUtils.lerp(L.neckBase.y - 0.02, hemY, v);
-        if (Math.abs(y - (L.waist.y + 0.05)) < 0.03) {
-          return {
-            vertexIndex: idx,
-            frameA: 'torso',
-            offsetA: worldToBoneLocal(p, L.chest, L.torsoQuat),
-            strength: 0.45,
-          };
-        }
-        return null;
-      },
-      stiffnessScale: 0.55,
-      windScale: 1.65,
-    }),
-  );
-
-  // Overfold Waterfall Drapery (Apoptygma)
-  if (options.showAccessory) {
-    panels.push(
-      buildTubePanel(L, {
-        id: 'grecian_apoptygma',
-        colorSlot: 'secondary',
-        rows: 12,
-        cols: 32,
-        closedU: true,
-        yTop: L.neckBase.y - 0.015,
-        yBottom: L.pelvis.y - 0.08,
-        profile: (v, theta) => {
-          const shoulderProx = Math.abs(Math.sin(theta));
-          const cowlDip = v < 0.35 ? -(1 - shoulderProx) * 0.075 * (1 - v / 0.35) : 0;
-          const wave = Math.sin(theta * 14) * 0.015 * v;
-          const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.072, 0.24, v) + wave;
-          const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.068, 0.21, v) + wave;
-          return [rx, rz, cowlDip];
-        },
-        attachRule: (r, _c, _v, theta, p, idx) => {
-          if (r === 0 && Math.abs(Math.sin(theta)) > 0.68) {
-            return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-          }
-          return null;
-        },
-        stiffnessScale: 0.5,
-        windScale: 1.8,
-      }),
-    );
-  }
-
-  // Gold shoulder brooches (fibulae) & waist cord
-  const rigidMeshes: BuiltGarment['rigidMeshes'] = (Lm, pal) => {
-    const g = new THREE.Group();
-    const goldMat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.35, metalness: 0.45 });
-    for (const sPos of [Lm.leftClavicleMid, Lm.rightClavicleMid]) {
-      const clasp = new THREE.Mesh(new THREE.SphereGeometry(0.018, 12, 10), goldMat);
-      clasp.userData.colorSlot = 'accent';
-      clasp.scale.set(1.2, 0.65, 1.2);
-      clasp.position.copy(sPos).add(new THREE.Vector3(0, 0.042, 0.01));
-      g.add(clasp);
-    }
-    if (options.showAccessory) {
-      const cord = new THREE.Mesh(
-        new THREE.TorusGeometry(Lm.waistRadiusX + 0.035, 0.007, 10, 32),
-        goldMat,
-      );
-      cord.userData.colorSlot = 'accent';
-      cord.rotation.x = Math.PI / 2;
-      cord.scale.set(1, (Lm.waistRadiusZ + 0.035) / (Lm.waistRadiusX + 0.035), 1);
-      cord.position.copy(Lm.waist).add(new THREE.Vector3(0, 0.05, 0));
-      g.add(cord);
-    }
-    return g;
-  };
-
-  return { panels, extraColliders: () => [], rigidMeshes };
-}
-
-// ============================================================================
-// 9. SHOULDER CLOAK & TUNIC (Dramatic Shoulder-Anchored Mantle)
-// ============================================================================
-function buildShoulderCloak(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const panels: ClothPanelSpec[] = [];
-  const cloakBottom = THREE.MathUtils.lerp(0.55, 0.10, (options.skirtLength - 30) / 70);
-
-  // Inner Belted Tunic
-  if (options.showAccessory) {
-    panels.push(
-      buildTubePanel(L, {
-        id: 'cloak_tunic',
-        colorSlot: 'secondary',
-        rows: 16,
-        cols: 28,
-        closedU: true,
-        yTop: L.neckBase.y - 0.01,
-        yBottom: 0.64,
-        profile: (v) => {
-          const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.03, 0.22, v);
-          const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.03, 0.18, v);
-          return [rx, rz];
-        },
-        attachRule: (r, _c, v, _t, p, idx) => {
-          if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-          if (v > 0.44 && v < 0.52) {
-            return {
-              vertexIndex: idx,
-              frameA: 'pelvis',
-              offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-              strength: 0.72,
-            };
-          }
-          return null;
-        },
-        stiffnessScale: 0.9,
-        windScale: 0.7,
-      }),
-    );
-  }
-
-  // Dramatic Sweeping Shoulder Cloak (Anchored across Neck & Both Moving Shoulders!)
-  panels.push(
-    buildTubePanel(L, {
-      id: 'shoulder_mantle',
-      colorSlot: 'primary',
-      rows: 22,
-      cols: 34,
-      closedU: false,
-      angleStart: 0.34,
-      angleEnd: Math.PI * 2 - 0.34,
-      yTop: L.neckBase.y + 0.01,
-      yBottom: cloakBottom,
-      profile: (v, theta) => {
-        // Broad sculptural flare over shoulders & down the back
-        const shoulderSpread = Math.abs(Math.sin(theta)) * 0.04;
-        const flare = Math.pow(v, 0.8);
-        const fold = Math.sin(theta * 11) * 0.022 * v;
-        const rx = THREE.MathUtils.lerp(L.shoulderHalfWidth + 0.05, 0.52, flare) + shoulderSpread + fold;
-        const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.06, 0.44, flare) + fold;
-        return [rx, rz, 0, -0.05 * flare];
-      },
-      attachRule: (r, _c, _v, _t, p, idx) => {
-        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        if (r === 1) return makeShoulderBlendedAttachment(idx, p, L, 0.72);
-        if (r === 2) return makeShoulderBlendedAttachment(idx, p, L, 0.35);
-        return null;
-      },
-      stiffnessScale: 0.95,
-      windScale: 1.75,
-    }),
-  );
-
-  // Brass Cloak Clasp Chain across Clavicles
-  const rigidMeshes: BuiltGarment['rigidMeshes'] = (Lm, pal) => {
-    const g = new THREE.Group();
-    const brassMat = new THREE.MeshStandardMaterial({ color: pal.trim, roughness: 0.35, metalness: 0.5 });
-    for (const sPos of [Lm.leftClavicleMid, Lm.rightClavicleMid]) {
-      const brooch = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.01, 16), brassMat);
-      brooch.userData.colorSlot = 'trim';
-      brooch.rotation.x = Math.PI / 2;
-      brooch.position.copy(sPos).add(new THREE.Vector3(0, 0.015, 0.095));
-      g.add(brooch);
-    }
-    return g;
-  };
-
-  return { panels, extraColliders: () => [], rigidMeshes };
-}
-
-// ============================================================================
-// 10. MODERN SHIRT (Cut, Fit, Long/Short Sleeves, Unbutton 1..7)
-// ============================================================================
-function buildModernShirt(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const panels: ClothPanelSpec[] = [];
-  // Generous clearance over chest/bust colliders even in Slim fit so shirt NEVER clips!
-  const fitEase = options.fit === 'slim' ? 0.036 : options.fit === 'loose' ? 0.068 : 0.048;
-  const unbuttoned = options.unbuttoned;
-
-  panels.push(
-    buildTubePanel(L, {
-      id: 'modern_shirt_body',
-      colorSlot: 'primary',
-      weave: 'cotton',
-      rows: 18,
-      cols: 32,
-      closedU: false,
-      angleStart: 0.04,
-      angleEnd: Math.PI * 2 - 0.04,
-      yTop: L.neckBase.y,
-      yBottom: L.pelvis.y - 0.14,
-      profile: (v, theta) => {
-        const btnIdx = Math.min(6, Math.floor(v * 7));
-        const isOpen = unbuttoned[btnIdx] ?? false;
-        const frontDist = Math.min(Math.abs(theta), Math.abs(theta - Math.PI * 2));
-        const openGap = isOpen && frontDist < 0.45 ? (0.45 - frontDist) * 0.14 : 0;
-        const rx = THREE.MathUtils.lerp(L.chestRadiusX + fitEase, L.hipRadiusX + fitEase + 0.015, v) + openGap;
-        const rz = THREE.MathUtils.lerp(L.chestRadiusZ + fitEase + 0.022, L.hipRadiusZ + fitEase + 0.016, v) + openGap * 0.5;
-        return [rx, rz];
-      },
-      attachRule: (r, c, v, _t, p, idx) => {
-        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        if (r === 1) return makeShoulderBlendedAttachment(idx, p, L, 0.55);
-        // Buttoned front placket pins left & right edges cleanly together
-        const isEdge = c === 0 || c === 32;
-        if (isEdge) {
-          const btnIdx = Math.min(6, Math.floor(v * 7));
-          if (!unbuttoned[btnIdx]) {
-            return {
-              vertexIndex: idx,
-              frameA: 'torso',
-              offsetA: worldToBoneLocal(
-                new THREE.Vector3(L.chest.x, p.y, p.z),
-                L.chest,
-                L.torsoQuat,
-              ),
-              strength: 0.78,
-            };
-          }
-        }
-        return null;
-      },
-      stiffnessScale: 1.05,
-      windScale: 0.95,
-    }),
-  );
-
-  // Shirt Folded Collar
-  panels.push(
-    buildTubePanel(L, {
-      id: 'modern_shirt_collar',
-      colorSlot: 'secondary',
-      rows: 4,
-      cols: 20,
-      closedU: false,
-      angleStart: 0.28,
-      angleEnd: Math.PI * 2 - 0.28,
-      yTop: L.neckBase.y + 0.042,
-      yBottom: L.neckBase.y - 0.015,
-      profile: (v) => [THREE.MathUtils.lerp(0.062, 0.088, v), THREE.MathUtils.lerp(0.064, 0.09, v)],
-      attachRule: (r, _c, _v, _t, p, idx) => makeShoulderBlendedAttachment(idx, p, L, r <= 1 ? 1.0 : 0.6),
-      stiffnessScale: 2.0,
-      windScale: 0.15,
-    }),
-  );
-
-  // Sleeves (Long or Short)
-  const lenRatio = options.sleeveLength === 'short' ? 0.36 : 0.95;
-  const full = options.fit === 'slim' ? 0.88 : options.fit === 'loose' ? 1.18 : 1.0;
-  panels.push(
-    buildSleevePanel(L, {
-      id: 'shirt_sleeve_l',
-      side: 'left',
-      colorSlot: 'primary',
-      style: 'fitted',
-      lengthRatio: lenRatio,
-      fullness: full,
-      stiffnessScale: 1.0,
-      windScale: 0.8,
-    }),
-    buildSleevePanel(L, {
-      id: 'shirt_sleeve_r',
-      side: 'right',
-      colorSlot: 'primary',
-      style: 'fitted',
-      lengthRatio: lenRatio,
-      fullness: full,
-      stiffnessScale: 1.0,
-      windScale: 0.8,
-    }),
-  );
-
-  return { panels, extraColliders: () => [] };
-}
-
-// ============================================================================
-// 11. TRENCH COAT (Belted Lapel Outerwear)
-// ============================================================================
-function buildTrenchCoat(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const panels: ClothPanelSpec[] = [];
-  const hemY = THREE.MathUtils.lerp(0.68, 0.22, (options.skirtLength - 30) / 70);
-
-  panels.push(
-    buildTubePanel(L, {
-      id: 'trench_coat_body',
-      colorSlot: 'primary',
-      rows: 22,
-      cols: 34,
-      closedU: false,
-      angleStart: 0.08,
-      angleEnd: Math.PI * 2 - 0.08,
-      yTop: L.neckBase.y + 0.01,
-      yBottom: hemY,
-      profile: (v, theta) => {
-        const y = THREE.MathUtils.lerp(L.neckBase.y + 0.01, hemY, v);
-        const waistPinch = options.showAccessory ? Math.exp(-Math.pow((y - L.waist.y) / 0.07, 2)) * 0.045 : 0;
-        const flare = Math.max(0, (L.waist.y - y) / Math.max(0.2, L.waist.y - hemY));
-        const fold = Math.sin(theta * 12) * 0.014 * flare;
-        const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.052, 0.34, flare) - waistPinch + fold;
-        const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.052, 0.28, flare) - waistPinch + fold;
-        return [rx, rz];
-      },
-      attachRule: (r, _c, v, _t, p, idx) => {
-        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        if (r === 1) return makeShoulderBlendedAttachment(idx, p, L, 0.65);
-        const y = THREE.MathUtils.lerp(L.neckBase.y + 0.01, hemY, v);
-        if (options.showAccessory && Math.abs(y - L.waist.y) < 0.03) {
-          return {
-            vertexIndex: idx,
-            frameA: 'pelvis',
-            offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-            strength: 0.78,
-          };
-        }
-        return null;
-      },
-      stiffnessScale: 1.5,
-      windScale: 0.9,
-    }),
-  );
-
-  // Coat sleeves
-  panels.push(
-    buildSleevePanel(L, {
-      id: 'coat_sleeve_l',
-      side: 'left',
-      colorSlot: 'primary',
-      style: 'fitted',
-      lengthRatio: 0.96,
-      fullness: 1.18,
-      stiffnessScale: 1.4,
-      windScale: 0.6,
-    }),
-    buildSleevePanel(L, {
-      id: 'coat_sleeve_r',
-      side: 'right',
-      colorSlot: 'primary',
-      style: 'fitted',
-      lengthRatio: 0.96,
-      fullness: 1.18,
-      stiffnessScale: 1.4,
-      windScale: 0.6,
-    }),
-  );
-
-  // Rigid leather waist belt & buckle
-  const rigidMeshes: BuiltGarment['rigidMeshes'] = options.showAccessory
-    ? (Lm, pal) => {
-        const g = new THREE.Group();
-        const beltMat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.55 });
-        const belt = new THREE.Mesh(
-          new THREE.CylinderGeometry(Lm.waistRadiusX + 0.042, Lm.waistRadiusX + 0.044, 0.046, 32, 1, true),
-          beltMat,
-        );
-        belt.userData.colorSlot = 'accent';
-        belt.scale.set(1, 1, (Lm.waistRadiusZ + 0.042) / (Lm.waistRadiusX + 0.042));
-        belt.position.copy(Lm.waist);
-        belt.quaternion.copy(Lm.pelvisQuat);
-        g.add(belt);
-        return g;
-      }
-    : undefined;
-
-  return { panels, extraColliders: () => [], rigidMeshes };
-}
-
-// ============================================================================
-// 12. DOWN JACKET (Quilted Puffer Baffles & Stand Collar)
-// ============================================================================
-function buildDownJacket(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const panels: ClothPanelSpec[] = [];
-
-  panels.push(
-    buildTubePanel(L, {
-      id: 'down_jacket_body',
-      colorSlot: 'primary',
-      rows: 20,
-      cols: 30,
-      closedU: true,
-      yTop: L.neckBase.y + 0.055,
-      yBottom: L.pelvis.y - 0.10,
-      profile: (v) => {
-        if (v < 0.14) {
-          // Puffy stand collar
-          return [0.088, 0.092];
-        }
-        const baffle = Math.abs(Math.sin(v * Math.PI * 6)) * 0.026;
-        const rx = THREE.MathUtils.lerp(L.chestRadiusX + 0.068, L.hipRadiusX + 0.055, v) + baffle;
-        const rz = THREE.MathUtils.lerp(L.chestRadiusZ + 0.072, L.hipRadiusZ + 0.058, v) + baffle;
-        return [rx, rz];
-      },
-      attachRule: (r, _c, v, _t, p, idx) => {
-        if (r === 0) return makeShoulderBlendedAttachment(idx, p, L, 1.0);
-        if (v < 0.25) return makeShoulderBlendedAttachment(idx, p, L, 0.65);
-        return {
-          vertexIndex: idx,
-          frameA: 'torso',
-          offsetA: worldToBoneLocal(p, L.chest, L.torsoQuat),
-          strength: 0.22,
-        };
-      },
-      stiffnessScale: 1.85,
-      windScale: 0.45,
-    }),
-  );
-
-  panels.push(
-    buildSleevePanel(L, {
-      id: 'puffer_sleeve_l',
-      side: 'left',
-      colorSlot: 'primary',
-      style: 'puffer',
-      lengthRatio: 0.96,
-      fullness: options.sleeveFullness * 1.1,
-      stiffnessScale: 1.65,
-      windScale: 0.4,
-    }),
-    buildSleevePanel(L, {
-      id: 'puffer_sleeve_r',
-      side: 'right',
-      colorSlot: 'primary',
-      style: 'puffer',
-      lengthRatio: 0.96,
-      fullness: options.sleeveFullness * 1.1,
-      stiffnessScale: 1.65,
-      windScale: 0.4,
-    }),
-  );
-
-  return { panels, extraColliders: () => [] };
-}
-
-// ============================================================================
-// 13. PLEATED SKIRT (Knife-Pleated Skirt with Adjustable Length & Volume)
-// ============================================================================
-function buildPleatedSkirt(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const lenRatio = (options.skirtLength - 30) / 70;
-  const hemY = THREE.MathUtils.lerp(0.60, 0.14, lenRatio);
-  const vol = options.skirtVolume;
-
-  const panel = buildTubePanel(L, {
-    id: 'pleated_skirt',
-    colorSlot: 'primary',
-    rows: 18,
-    cols: 44,
-    closedU: true,
-    yTop: L.waist.y + 0.01,
-    yBottom: hemY,
-    profile: (v, theta) => {
-      // Sharp accordion knife pleats!
-      const saw = Math.asin(Math.sin(theta * 22)) / (Math.PI / 2);
-      const pleatAmp = (0.008 + 0.024 * v) * vol;
-      const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.02, 0.28 * vol + 0.12 * lenRatio, v) + saw * pleatAmp;
-      const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.02, 0.25 * vol + 0.10 * lenRatio, v) + saw * pleatAmp;
-      return [rx, rz];
-    },
-    attachRule: (r, _c, _v, _t, p, idx) =>
-      r <= 1
-        ? {
-            vertexIndex: idx,
-            frameA: 'pelvis',
-            offsetA: worldToBoneLocal(p, L.pelvis, L.pelvisQuat),
-            strength: r === 0 ? 1.0 : 0.6,
-          }
-        : null,
-    stiffnessScale: 1.35,
-    windScale: 1.55,
+    windScale: 1.45,
+    preservePleatAngles: 0.84,
+    layer: 1,
+    skinOffset: 0.0052,
   });
 
   return { panels: [panel], extraColliders: () => [] };
 }
 
 // ============================================================================
-// 14. LONG SKIRT (Fluid A-Line Maxi Skirt)
+// 15. LONG SKIRT (Contoured Hip Yoke -> Fluid Gravity-Draped A-Line Maxi Skirt!)
 // ============================================================================
 function buildLongSkirt(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const hemY = THREE.MathUtils.lerp(0.46, 0.07, (options.skirtLength - 30) / 70);
+  const hemY = THREE.MathUtils.lerp(0.46, 0.08, (options.skirtLength - 30) / 70);
   const vol = options.skirtVolume;
 
-  const panel = buildTubePanel(L, {
+  const panel = buildContouredTube(L, {
     id: 'long_skirt',
     colorSlot: 'primary',
-    rows: 22,
-    cols: 36,
+    weave: 'silk',
+    rows: 24,
+    cols: 48,
     closedU: true,
-    yTop: L.waist.y + 0.01,
+    yTop: 1.05,
     yBottom: hemY,
-    profile: (v, theta) => {
-      const wave = Math.sin(theta * 12) * 0.014 * v;
-      const rx = THREE.MathUtils.lerp(L.waistRadiusX + 0.02, 0.34 * vol, Math.pow(v, 0.85)) + wave;
-      const rz = THREE.MathUtils.lerp(L.waistRadiusZ + 0.02, 0.30 * vol, Math.pow(v, 0.85)) + wave;
-      return [rx, rz];
+    easeProfile: (v, theta) => {
+      const wave = Math.sin(theta * 12) * 0.010 * Math.pow(v, 0.9);
+      const flareX = THREE.MathUtils.lerp(0.006, 0.17 * vol, Math.pow(v, 1.05)) + wave;
+      const flareZ = THREE.MathUtils.lerp(0.006, 0.14 * vol, Math.pow(v, 1.05)) + wave;
+      return [flareX, flareZ];
     },
     attachRule: (r, _c, _v, _t, p, idx) =>
       r === 0
@@ -2543,29 +3149,31 @@ function buildLongSkirt(L: RigLandmarks, options: GarmentOptions): BuiltGarment 
             strength: 1.0,
           }
         : null,
-    stiffnessScale: 0.72,
-    windScale: 1.65,
+    stiffnessScale: 0.65,
+    windScale: 1.55,
+    layer: 1,
+    skinOffset: 0.0052,
   });
 
   return { panels: [panel], extraColliders: () => [] };
 }
 
 // ============================================================================
-// 15. WIDE TROUSERS (Belted Wide-Leg Trousers)
+// 16. WIDE TROUSERS (Continuous Tailored 4-Panel Bifurcated Trousers + Belt!)
 // ============================================================================
 function buildWideTrousers(L: RigLandmarks, options: GarmentOptions): BuiltGarment {
-  const panels = buildTrousersPanels(L, 'primary', options.fit, L.waist.y + 0.02, 0.06);
+  const built = buildTailoredTrousers(L, 'primary', options.fit, 1.055, 0.055, 'wool', 1);
 
   const rigidMeshes: BuiltGarment['rigidMeshes'] = options.showAccessory
     ? (Lm, pal) => {
         const g = new THREE.Group();
-        const mat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.55 });
+        const mat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.52 });
         const belt = new THREE.Mesh(
-          new THREE.CylinderGeometry(Lm.waistRadiusX + 0.028, Lm.waistRadiusX + 0.028, 0.036, 32, 1, true),
+          new THREE.CylinderGeometry(Lm.waistRadiusX + 0.012, Lm.waistRadiusX + 0.012, 0.032, 32, 1, true),
           mat,
         );
         belt.userData.colorSlot = 'accent';
-        belt.scale.set(1, 1, (Lm.waistRadiusZ + 0.028) / (Lm.waistRadiusX + 0.028));
+        belt.scale.set(1, 1, (Lm.waistRadiusZ + 0.012) / (Lm.waistRadiusX + 0.012));
         belt.position.copy(Lm.waist).add(new THREE.Vector3(0, 0.01, 0));
         belt.quaternion.copy(Lm.pelvisQuat);
         g.add(belt);
@@ -2573,5 +3181,5 @@ function buildWideTrousers(L: RigLandmarks, options: GarmentOptions): BuiltGarme
       }
     : undefined;
 
-  return { panels, extraColliders: () => [], rigidMeshes };
+  return { ...built, rigidMeshes };
 }

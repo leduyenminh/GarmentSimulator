@@ -1,21 +1,13 @@
 import * as THREE from 'three';
 import { ArmPose, BodyPose, LegPose } from '../types/simulator';
 import { createSculptedHuman, SculptedHumanParts } from './humanBodyMesh';
+import { BodyCollider, ColliderType, SkinnedBodyCollider } from './bodyCollider';
 
-export type ColliderType = 'sphere' | 'capsule' | 'ellipsoid';
-
-export interface BodyCollider {
-  type: ColliderType;
-  a: THREE.Vector3;
-  b?: THREE.Vector3;
-  r: number;
-  radii?: THREE.Vector3;
-  quat?: THREE.Quaternion;
-  invQuat?: THREE.Quaternion;
-  tag: string;
-}
+export type { BodyCollider, ColliderType };
+export { SkinnedBodyCollider };
 
 export interface RigLandmarks {
+  cut: 'womens' | 'mens';
   pelvis: THREE.Vector3;
   pelvisQuat: THREE.Quaternion;
   waist: THREE.Vector3;
@@ -44,6 +36,8 @@ export interface RigLandmarks {
   rightAnkle: THREE.Vector3;
   leftThighQuat: THREE.Quaternion;
   rightThighQuat: THREE.Quaternion;
+  leftShinQuat: THREE.Quaternion;
+  rightShinQuat: THREE.Quaternion;
   shoulderHalfWidth: number;
   chestRadiusX: number;
   chestRadiusZ: number;
@@ -118,7 +112,9 @@ export class MannequinRig {
   public hoveredJoint: JointGizmoId | null = null;
 
   public landmarks!: RigLandmarks;
+  public surfaceCollider!: SkinnedBodyCollider;
   private colliders: BodyCollider[] = [];
+  private surfaceNeedsSnap = true;
 
   // Dimensions (meters)
   public readonly upperArmLen = 0.285;
@@ -177,6 +173,8 @@ export class MannequinRig {
       this.thighLen,
       this.shinLen,
     );
+    this.surfaceCollider = new SkinnedBodyCollider(this.humanParts.collisionProxy);
+    this.surfaceNeedsSnap = true;
 
     // Attach end-effector markers to distal bones
     this.leftWristMarker.position.set(0, -this.forearmLen, 0);
@@ -473,10 +471,18 @@ export class MannequinRig {
 
     this.root.updateMatrixWorld(true);
     this.humanParts.skeleton.update();
+    this.surfaceCollider.updateFromSkeleton(this.humanParts.skeleton, this.surfaceNeedsSnap);
+    this.surfaceNeedsSnap = false;
 
     this.computeLandmarks(chestRX, chestRZ, waistRX, waistRZ, hipRX, hipRZ, baseShoulderX);
     this.rebuildColliders();
     this.updateGizmos();
+  }
+
+  public snapSurfaceColliderHistory() {
+    if (this.surfaceCollider && this.humanParts) {
+      this.surfaceCollider.updateFromSkeleton(this.humanParts.skeleton, true);
+    }
   }
 
   private applyArmPose(
@@ -558,6 +564,7 @@ export class MannequinRig {
     const rightShoulder = this.getWorldPos(B.rightUpperArm);
 
     this.landmarks = {
+      cut: this.currentCut,
       pelvis: this.getWorldPos(B.pelvis),
       pelvisQuat: this.getWorldQuat(B.pelvis),
       waist: this.getWorldPos(B.spine, new THREE.Vector3(0, 0.04, 0)),
@@ -586,6 +593,8 @@ export class MannequinRig {
       rightAnkle: this.getWorldPos(this.rightAnkleMarker),
       leftThighQuat: this.getWorldQuat(B.leftThigh),
       rightThighQuat: this.getWorldQuat(B.rightThigh),
+      leftShinQuat: this.getWorldQuat(B.leftShin),
+      rightShinQuat: this.getWorldQuat(B.rightShin),
       shoulderHalfWidth: baseShoulderX,
       chestRadiusX: chestRX,
       chestRadiusZ: chestRZ,
@@ -619,56 +628,49 @@ export class MannequinRig {
       });
     };
 
-    const addCapsule = (a: THREE.Vector3, b: THREE.Vector3, r: number, tag: string) => {
-      list.push({ type: 'capsule', a: a.clone(), b: b.clone(), r, tag });
+    const addTaperedCapsule = (a: THREE.Vector3, b: THREE.Vector3, rA: number, rB: number, tag: string) => {
+      list.push({ type: 'taperedCapsule', a: a.clone(), b: b.clone(), r: rA, rB, tag });
     };
 
     const addSphere = (a: THREE.Vector3, r: number, tag: string) => {
       list.push({ type: 'sphere', a: a.clone(), r, tag });
     };
 
-    // Dense, guaranteed-enclosing human body colliders (+22mm shell outside every rendered SkinnedMesh part!)
+    // Tight inner anatomical safety core (-5mm inside rendered skin!):
+    // Prevents deep tunneling during rapid pose snaps while letting SkinnedBodyCollider
+    // perform millimeter-accurate surface wrapping over waist, bust, spine, shoulders, and limbs!
     const isMens = this.currentCut === 'mens';
-    addEllipsoid(L.chest, L.chestRadiusX + 0.024, 0.172, L.chestRadiusZ + 0.036, L.torsoQuat, 'torso');
-    // Subtle smooth bust/pectoral front support (blends gently inside torso ellipsoid without bulging!)
-    const bustZ = L.chestRadiusZ + (isMens ? 0.004 : 0.010);
-    const bustOffsetL = new THREE.Vector3(0.058, -0.015, bustZ).applyQuaternion(L.torsoQuat).add(L.chest);
-    const bustOffsetR = new THREE.Vector3(-0.058, -0.015, bustZ).applyQuaternion(L.torsoQuat).add(L.chest);
-    addSphere(bustOffsetL, isMens ? 0.052 : 0.056, 'bustL');
-    addSphere(bustOffsetR, isMens ? 0.052 : 0.056, 'bustR');
+    const armScale = isMens ? 1.12 : 0.96;
+    const legScale = isMens ? 1.04 : 1.0;
 
-    addEllipsoid(L.waist, L.waistRadiusX + 0.022, 0.125, L.waistRadiusZ + 0.026, L.torsoQuat, 'waist');
-    addEllipsoid(L.pelvis, L.hipRadiusX + 0.024, 0.138, L.hipRadiusZ + 0.032, L.pelvisQuat, 'pelvis');
-    addCapsule(L.neckBase, L.neckTop, 0.056, 'neck');
-    addSphere(L.head, 0.098, 'head');
+    addEllipsoid(L.chest, L.chestRadiusX - 0.008, 0.135, L.chestRadiusZ - 0.008, L.torsoQuat, 'torso');
+    addEllipsoid(L.waist, L.waistRadiusX - 0.008, 0.092, L.waistRadiusZ - 0.008, L.torsoQuat, 'waist');
+    addEllipsoid(L.pelvis, L.hipRadiusX - 0.008, 0.105, L.hipRadiusZ - 0.008, L.pelvisQuat, 'pelvis');
+    addTaperedCapsule(L.neckBase, L.neckTop, 0.041, 0.039, 'neck');
+    addSphere(L.head, 0.088, 'head');
 
-    // Movable Shoulders & Clavicles (generous caps eliminate shoulder-cap poke-through completely!)
-    addSphere(L.leftShoulder, 0.066, 'leftShoulder');
-    addSphere(L.rightShoulder, 0.066, 'rightShoulder');
-    addCapsule(L.neckBase, L.leftShoulder, 0.048, 'leftClavicle');
-    addCapsule(L.neckBase, L.rightShoulder, 0.048, 'rightClavicle');
+    // Anatomically tapered inner limb cores (never ballooned constant cylinders!)
+    addSphere(L.leftShoulder, 0.044 * armScale, 'leftShoulder');
+    addSphere(L.rightShoulder, 0.044 * armScale, 'rightShoulder');
+    addTaperedCapsule(L.leftShoulder, L.leftElbow, 0.043 * armScale, 0.032 * armScale, 'leftUpperArm');
+    addTaperedCapsule(L.rightShoulder, L.rightElbow, 0.043 * armScale, 0.032 * armScale, 'rightUpperArm');
+    addTaperedCapsule(L.leftElbow, L.leftWrist, 0.033 * armScale, 0.019 * armScale, 'leftForearm');
+    addTaperedCapsule(L.rightElbow, L.rightWrist, 0.033 * armScale, 0.019 * armScale, 'rightForearm');
 
-    // Arms & Elbows (generous radius prevents forearm/elbow poke-through in bent poses!)
-    addCapsule(L.leftShoulder, L.leftElbow, 0.058, 'leftUpperArm');
-    addCapsule(L.rightShoulder, L.rightElbow, 0.058, 'rightUpperArm');
-    addSphere(L.leftElbow, 0.050, 'leftElbow');
-    addSphere(L.rightElbow, 0.050, 'rightElbow');
-    addCapsule(L.leftElbow, L.leftWrist, 0.046, 'leftForearm');
-    addCapsule(L.rightElbow, L.rightWrist, 0.046, 'rightForearm');
-
-    // Legs & Knees (generous radius prevents thigh/knee poke-through in Contrapposto & seated poses!)
-    addCapsule(L.leftHip, L.leftKnee, 0.086, 'leftThigh');
-    addCapsule(L.rightHip, L.rightKnee, 0.086, 'rightThigh');
-    addSphere(L.leftKnee, 0.062, 'leftKnee');
-    addSphere(L.rightKnee, 0.062, 'rightKnee');
-    addCapsule(L.leftKnee, L.leftAnkle, 0.060, 'leftShin');
-    addCapsule(L.rightKnee, L.rightAnkle, 0.060, 'rightShin');
+    addTaperedCapsule(L.leftHip, L.leftKnee, 0.070 * legScale, 0.043 * legScale, 'leftThigh');
+    addTaperedCapsule(L.rightHip, L.rightKnee, 0.070 * legScale, 0.043 * legScale, 'rightThigh');
+    addTaperedCapsule(L.leftKnee, L.leftAnkle, 0.044 * legScale, 0.029 * legScale, 'leftShin');
+    addTaperedCapsule(L.rightKnee, L.rightAnkle, 0.044 * legScale, 0.029 * legScale, 'rightShin');
 
     this.colliders = list;
   }
 
   public getColliders(): BodyCollider[] {
     return this.colliders;
+  }
+
+  public getSurfaceCollider(): SkinnedBodyCollider {
+    return this.surfaceCollider;
   }
 
   public getJointWorldPosition(id: JointGizmoId): THREE.Vector3 {
