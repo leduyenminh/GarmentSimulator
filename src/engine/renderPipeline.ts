@@ -149,15 +149,15 @@ export class StudioRenderPipeline {
     const roomEnv = new RoomEnvironment();
     this.envRenderTarget = pmrem.fromScene(roomEnv, 0.04);
     this.scene.environment = this.envRenderTarget.texture;
-    this.scene.environmentIntensity = 0.34;
+    this.scene.environmentIntensity = 0.28;
     roomEnv.dispose();
     pmrem.dispose();
 
     // Studio 3-point lighting rig
-    this.ambientLight = new THREE.HemisphereLight('#ffffff', '#cfc9bf', 0.42);
+    this.ambientLight = new THREE.HemisphereLight('#ffffff', '#c7c1b6', 0.40);
     this.scene.add(this.ambientLight);
 
-    this.keyLight = new THREE.DirectionalLight('#fffaf2', 2.4);
+    this.keyLight = new THREE.DirectionalLight('#fffaf2', 2.55);
     this.keyLight.castShadow = true;
     this.keyLight.shadow.mapSize.set(2048, 2048);
     this.keyLight.shadow.camera.near = 0.4;
@@ -166,8 +166,8 @@ export class StudioRenderPipeline {
     this.keyLight.shadow.camera.right = 1.45;
     this.keyLight.shadow.camera.top = 2.05;
     this.keyLight.shadow.camera.bottom = -0.3;
-    this.keyLight.shadow.bias = -0.00035;
-    this.keyLight.shadow.normalBias = 0.015;
+    this.keyLight.shadow.bias = -0.0002;
+    this.keyLight.shadow.normalBias = 0.0045;
     this.keyLight.target.position.set(0, 0.95, 0);
     this.scene.add(this.keyLight, this.keyLight.target);
 

@@ -34,10 +34,10 @@ export interface GarmentMetadata {
 }
 
 const STUDIO_CREAM: GarmentPalette = {
-  primary: '#eeeae2',
-  secondary: '#e2dcd2',
-  accent: '#d4ccc0',
-  trim: '#cfc5b6',
+  primary: '#eae6de',
+  secondary: '#dfd8ce',
+  accent: '#d0c7ba',
+  trim: '#c8beae',
 };
 
 export const GARMENTS: GarmentMetadata[] = [

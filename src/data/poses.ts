@@ -551,7 +551,7 @@ export const LIGHTING_PRESETS: Record<
   LightingPreset,
   { labelEn: string; labelVi: string; azimuth: number; elevation: number; key: number; ambient: number; rim: number }
 > = {
-  rembrandt: { labelEn: 'Rembrandt', labelVi: 'Rembrandt', azimuth: -45, elevation: 40, key: 2.5, ambient: 0.55, rim: 0.35 },
+  rembrandt: { labelEn: 'Rembrandt', labelVi: 'Rembrandt', azimuth: -45, elevation: 40, key: 2.65, ambient: 0.44, rim: 0.38 },
   side: { labelEn: 'Side', labelVi: 'Ngang', azimuth: -85, elevation: 18, key: 2.7, ambient: 0.45, rim: 0.3 },
   front: { labelEn: 'Front', labelVi: 'Trước', azimuth: 0, elevation: 25, key: 2.2, ambient: 0.65, rim: 0.2 },
   top: { labelEn: 'Top', labelVi: 'Đỉnh', azimuth: -15, elevation: 78, key: 2.6, ambient: 0.45, rim: 0.25 },

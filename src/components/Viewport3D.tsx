@@ -71,36 +71,57 @@ function resolvePalette(garmentId: GarmentId, opts: GarmentOptions) {
   };
 }
 
-function lerpArm(cur: ArmPose, target: ArmPose, alpha: number) {
-  cur.shoulderPos.elevation += (target.shoulderPos.elevation - cur.shoulderPos.elevation) * alpha;
-  cur.shoulderPos.protraction += (target.shoulderPos.protraction - cur.shoulderPos.protraction) * alpha;
-  cur.shoulderPos.width += (target.shoulderPos.width - cur.shoulderPos.width) * alpha;
-  cur.shoulderRaiseFront += (target.shoulderRaiseFront - cur.shoulderRaiseFront) * alpha;
-  cur.shoulderRaiseSide += (target.shoulderRaiseSide - cur.shoulderRaiseSide) * alpha;
-  cur.shoulderInwardTurn += (target.shoulderInwardTurn - cur.shoulderInwardTurn) * alpha;
-  cur.elbowBend += (target.elbowBend - cur.elbowBend) * alpha;
-  cur.elbowPronation += (target.elbowPronation - cur.elbowPronation) * alpha;
+function lerpArm(cur: ArmPose, target: ArmPose, alpha: number): number {
+  let d = 0;
+  const step = (a: number, b: number) => {
+    const diff = (b - a) * alpha;
+    if (Math.abs(diff) > d) d = Math.abs(diff);
+    return a + diff;
+  };
+  cur.shoulderPos.elevation = step(cur.shoulderPos.elevation, target.shoulderPos.elevation);
+  cur.shoulderPos.protraction = step(cur.shoulderPos.protraction, target.shoulderPos.protraction);
+  cur.shoulderPos.width = step(cur.shoulderPos.width, target.shoulderPos.width);
+  cur.shoulderRaiseFront = step(cur.shoulderRaiseFront, target.shoulderRaiseFront);
+  cur.shoulderRaiseSide = step(cur.shoulderRaiseSide, target.shoulderRaiseSide);
+  cur.shoulderInwardTurn = step(cur.shoulderInwardTurn, target.shoulderInwardTurn);
+  cur.elbowBend = step(cur.elbowBend, target.elbowBend);
+  cur.elbowPronation = step(cur.elbowPronation, target.elbowPronation);
+  return d;
 }
 
-function lerpLeg(cur: LegPose, target: LegPose, alpha: number) {
-  cur.hipRaiseFront += (target.hipRaiseFront - cur.hipRaiseFront) * alpha;
-  cur.hipRaiseSide += (target.hipRaiseSide - cur.hipRaiseSide) * alpha;
-  cur.hipInwardTurn += (target.hipInwardTurn - cur.hipInwardTurn) * alpha;
-  cur.kneeBend += (target.kneeBend - cur.kneeBend) * alpha;
-  cur.ankleTilt += (target.ankleTilt - cur.ankleTilt) * alpha;
+function lerpLeg(cur: LegPose, target: LegPose, alpha: number): number {
+  let d = 0;
+  const step = (a: number, b: number) => {
+    const diff = (b - a) * alpha;
+    if (Math.abs(diff) > d) d = Math.abs(diff);
+    return a + diff;
+  };
+  cur.hipRaiseFront = step(cur.hipRaiseFront, target.hipRaiseFront);
+  cur.hipRaiseSide = step(cur.hipRaiseSide, target.hipRaiseSide);
+  cur.hipInwardTurn = step(cur.hipInwardTurn, target.hipInwardTurn);
+  cur.kneeBend = step(cur.kneeBend, target.kneeBend);
+  cur.ankleTilt = step(cur.ankleTilt, target.ankleTilt);
+  return d;
 }
 
-function lerpBodyPose(cur: BodyPose, target: BodyPose, alpha: number) {
-  cur.torso.bend += (target.torso.bend - cur.torso.bend) * alpha;
-  cur.torso.sideBend += (target.torso.sideBend - cur.torso.sideBend) * alpha;
-  cur.torso.twist += (target.torso.twist - cur.torso.twist) * alpha;
-  cur.pelvis.bend += (target.pelvis.bend - cur.pelvis.bend) * alpha;
-  cur.pelvis.sideBend += (target.pelvis.sideBend - cur.pelvis.sideBend) * alpha;
-  cur.pelvis.heightOffset += (target.pelvis.heightOffset - cur.pelvis.heightOffset) * alpha;
-  lerpArm(cur.leftArm, target.leftArm, alpha);
-  lerpArm(cur.rightArm, target.rightArm, alpha);
-  lerpLeg(cur.leftLeg, target.leftLeg, alpha);
-  lerpLeg(cur.rightLeg, target.rightLeg, alpha);
+function lerpBodyPose(cur: BodyPose, target: BodyPose, alpha: number): number {
+  let d = 0;
+  const step = (a: number, b: number) => {
+    const diff = (b - a) * alpha;
+    if (Math.abs(diff) > d) d = Math.abs(diff);
+    return a + diff;
+  };
+  cur.torso.bend = step(cur.torso.bend, target.torso.bend);
+  cur.torso.sideBend = step(cur.torso.sideBend, target.torso.sideBend);
+  cur.torso.twist = step(cur.torso.twist, target.torso.twist);
+  cur.pelvis.bend = step(cur.pelvis.bend, target.pelvis.bend);
+  cur.pelvis.sideBend = step(cur.pelvis.sideBend, target.pelvis.sideBend);
+  cur.pelvis.heightOffset = step(cur.pelvis.heightOffset, target.pelvis.heightOffset);
+  d = Math.max(d, lerpArm(cur.leftArm, target.leftArm, alpha));
+  d = Math.max(d, lerpArm(cur.rightArm, target.rightArm, alpha));
+  d = Math.max(d, lerpLeg(cur.leftLeg, target.leftLeg, alpha));
+  d = Math.max(d, lerpLeg(cur.rightLeg, target.rightLeg, alpha));
+  return d;
 }
 
 const JOINT_LABELS: Record<JointGizmoId, { en: string; vi: string }> = {
@@ -210,6 +231,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
       const st = stateRef.current;
       animatedPoseRef.current = JSON.parse(JSON.stringify(st.pose));
       eng.mannequin.updatePose(animatedPoseRef.current, st.garmentOptions.cut);
+      eng.mannequin.snapSurfaceColliderHistory();
       const built = buildGarment(st.garmentId, eng.mannequin.landmarks, st.garmentOptions);
       const palette = resolvePalette(st.garmentId, st.garmentOptions);
       eng.cloth.loadGarment(
@@ -219,18 +241,15 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         st.garmentOptions.creases,
         st.garmentOptions.colorMode === 'studio',
       );
-      const calmWind: WindSettings = { ...st.wind, freeze: false, speed: Math.min(st.wind.speed, 0.3) };
-      for (let i = 0; i < 18; i++) {
-        eng.cloth.step(
-          1 / 60,
-          eng.mannequin.landmarks,
-          eng.mannequin.getColliders(),
-          st.garmentOptions.stiffness,
-          st.garmentOptions.creases,
-          calmWind,
-          4,
-        );
-      }
+      eng.cloth.warmupDrape(
+        eng.mannequin.landmarks,
+        eng.mannequin.getColliders(),
+        st.garmentOptions.stiffness,
+        st.garmentOptions.creases,
+        st.wind,
+        eng.mannequin.getSurfaceCollider(),
+        42,
+      );
     };
 
     useImperativeHandle(ref, () => ({
@@ -743,8 +762,8 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
           mannequin.orientGizmoRingsToCamera(camera);
 
           // Smooth pose easing so switching Typical Poses drapes cloth gracefully without snagging!
-          const smoothAlpha = activeMode === 'joint' ? 0.65 : Math.min(1, dt * 11);
-          lerpBodyPose(animatedPoseRef.current, st.pose, smoothAlpha);
+          const smoothAlpha = activeMode === 'joint' ? 0.65 : Math.min(1, dt * 10);
+          const poseDelta = lerpBodyPose(animatedPoseRef.current, st.pose, smoothAlpha);
 
           mannequin.updatePose(animatedPoseRef.current, st.garmentOptions.cut);
           cloth.step(
@@ -754,8 +773,12 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
             st.garmentOptions.stiffness,
             st.garmentOptions.creases,
             st.wind,
-            5,
+            6,
+            mannequin.getSurfaceCollider(),
           );
+          if (poseDelta > 1e-3 || activeMode === 'joint') {
+            cloth.updateRigidMeshes(mannequin.landmarks);
+          }
         }
 
         controls.update();
@@ -809,14 +832,6 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>(
         garmentOptions.colorMode === 'studio',
       );
     }, [garmentId, garmentOptions.colorMode, garmentOptions.customColor, garmentOptions.creases]);
-
-    // Update rigid attachments (obi bow, brooches, belts) when pose shifts
-    useEffect(() => {
-      const eng = engineRef.current;
-      if (!eng || subject === 'hands') return;
-      eng.mannequin.updatePose(pose, garmentOptions.cut);
-      eng.cloth.updateRigidMeshes(eng.mannequin.landmarks);
-    }, [pose, garmentOptions.cut, subject]);
 
     // Recenter camera smoothly per subject (Hands / Tops / Bottoms / Traditional)
     useEffect(() => {
